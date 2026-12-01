@@ -26,6 +26,8 @@
 
   ※ .pkg / .deb / .rpm 安装位置为 /usr/local/bin，自带网络核心
     （etfnet-core）和图形界面（etf-gui），装完即全功能可用。
+  ※ Linux 版说明：截屏贴图暂未实现（点该 Tab 会提示暂不支持），
+    文件互传与磁盘共享功能完整可用。
   ※ 卸载：macOS / Linux 终端执行 etf-uninstall；
     Windows 在「设置 → 应用 → 安装的应用」里卸载。
   ※ macOS 若双击 .pkg 提示「来自未知开发者」：按住 Control 点安装包

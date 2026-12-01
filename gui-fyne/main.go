@@ -6,6 +6,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"image/color"
 	"net"
 	"os"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/app"
+	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/driver/desktop"
@@ -36,6 +38,14 @@ type guiConfig struct {
 	MountDrive  string `json:"mount_drive,omitempty"`
 	ExitOnClose bool   `json:"exit_on_close,omitempty"` // true=点关闭直接退出；false(默认)=缩到托盘
 	ShareOn     bool   `json:"share_on,omitempty"`      // 共享开关状态：重启后自动恢复共享
+
+	// 截屏贴图
+	ShotDir     string `json:"shot_dir,omitempty"`
+	HotShot     string `json:"hot_shot,omitempty"`
+	HotShotCopy string `json:"hot_shot_copy,omitempty"`
+	HotPin      string `json:"hot_pin,omitempty"`
+	HotPinsHide string `json:"hot_pins_hide,omitempty"`
+	HotDisabled bool   `json:"hot_disabled,omitempty"`
 }
 
 func cfgPath() string {
@@ -83,6 +93,14 @@ type fyneGUI struct {
 	mountSel     *widget.Select
 	mountDriveLE *widget.Entry
 	shareSrv     *core.ShareServer
+
+	// 截屏贴图
+	sm         *shotMgr
+	shotDirLE  *widget.Entry
+	shotList   *widget.List
+	shotItems  []string
+	hotLBs     map[int]*widget.Label
+	hotDisable *widget.Check
 
 	// 托盘
 	app           fyne.App
@@ -140,8 +158,9 @@ func main() {
 	w := a.NewWindow("etf 快传 - 文件互传工具")
 	w.Resize(fyne.NewSize(620, 640))
 	g.w = w
+	g.sm = newShotMgr(g, cfg)
 
-	g.statusLB = widget.NewLabel("就绪。填好文件接收码 → 连接网络 → 拖文件即发。")
+	g.statusLB = widget.NewLabel("就绪。填好文件接收码 → 点「连接」→ 拖文件即发。")
 	g.statusLB.Wrapping = fyne.TextWrapWord
 	g.nameLE = widget.NewEntry()
 	g.nameLE.PlaceHolder = "与对方约定一致的接收码"
@@ -167,25 +186,35 @@ func main() {
 	g.bar = widget.NewProgressBar()
 	g.shareBtn = widget.NewButton("开始共享（把本机目录发布给远端）", g.onShareToggle)
 
-	// 顶部：文件接收码（两个功能共用）
-	codeRow := container.NewBorder(nil, nil, widget.NewLabel("文件接收码:"), nil, g.nameLE)
+	// 顶部：文件接收码（两个功能共用）+ 一键连接
+	connectBtn := widget.NewButton("连接", g.onConnectOnly)
+	codeRow := container.NewBorder(nil, nil, widget.NewLabel("文件接收码:"), connectBtn, g.nameLE)
 
 	// Tab 1：文件互传
 	dirRow := container.NewBorder(nil, nil, widget.NewLabel("接收目录:"), widget.NewButton("浏览…", g.onBrowseDir), g.saveLE)
 	peerRow := container.NewBorder(nil, nil, widget.NewLabel("发送给:"), widget.NewButton("刷新设备", g.onRefresh), g.peerSel)
 
-	dropHint := widget.NewLabel("⇩ 把文件拖进本窗口任意位置，松手即发送 ⇩\n（也可点击下方按钮选择文件）")
+	// 拖拽区：铺满 tab 剩余空间，提示居中、按钮贴底
+	dropHint := widget.NewLabel("⇩ 把文件拖进本窗口任意位置，松手即发送 ⇩")
 	dropHint.TextStyle = fyne.TextStyle{Bold: true}
 	dropHint.Alignment = fyne.TextAlignCenter
-	dropBox := container.NewVBox(
-		container.NewCenter(dropHint),
-		widget.NewSeparator(),
-		container.NewGridWithColumns(2,
-			widget.NewButton("选择文件发送…", g.onBrowse),
-			widget.NewButton("连接网络", g.onConnectOnly),
-		),
+	dropSub := widget.NewLabel("（也可点击下方按钮选择文件）")
+	dropSub.Alignment = fyne.TextAlignCenter
+	dropRect := canvas.NewRectangle(color.NRGBA{R: 0, G: 0, B: 0, A: 12})
+	dropRect.CornerRadius = 8
+	dropRect.StrokeColor = color.NRGBA{R: 0, G: 0, B: 0, A: 45}
+	dropRect.StrokeWidth = 2
+	dropInner := container.NewBorder(
+		nil,
+		container.NewPadded(widget.NewButton("选择文件发送…", g.onBrowse)),
+		nil, nil,
+		container.NewCenter(container.NewVBox(dropHint, dropSub)),
 	)
-	tabFile := container.NewVBox(dirRow, peerRow, widget.NewSeparator(), dropBox)
+	dropArea := container.NewStack(dropRect, container.NewPadded(dropInner))
+	tabFile := container.NewBorder(
+		container.NewVBox(dirRow, peerRow, widget.NewSeparator()),
+		nil, nil, nil, dropArea,
+	)
 
 	// Tab 2：磁盘共享
 	shareDirRow := container.NewBorder(nil, nil, widget.NewLabel("共享目录:"), widget.NewButton("浏览…", g.onBrowseShareDir), g.shareLE)
@@ -211,6 +240,7 @@ func main() {
 	tabs := container.NewAppTabs(
 		container.NewTabItem("文件互传", tabFile),
 		container.NewTabItem("磁盘共享", tabShare),
+		container.NewTabItem("截屏贴图", g.buildShotTab(cfg)),
 	)
 
 	logScroll := container.NewScroll(g.logTE)
@@ -241,6 +271,17 @@ func main() {
 
 	// 系统托盘（macOS 菜单栏）：关窗口不退出
 	g.initTray(a)
+
+	// 截屏贴图：注册全局热键（Carbon），失败不影响其它功能
+	g.sm.startHotkeys()
+
+	// 自测：ETF_SHOT_SELFTEST=1 时跑一遍「整屏截屏 → 标注 → 自动保存」
+	if os.Getenv("ETF_SHOT_SELFTEST") != "" {
+		go func() {
+			time.Sleep(2 * time.Second)
+			g.sm.selfTest()
+		}()
+	}
 
 	// 启动自动连接：接收码已配置时，打开窗口即自动组网并搜索设备
 	if cfg.Name != "" {
@@ -333,19 +374,22 @@ func (g *fyneGUI) refreshPeers() {
 		g.mountSel.Refresh()
 		g.peerSel.ClearSelected()
 		g.mountSel.ClearSelected()
-		if len(items) > 0 {
-			// 自动选中第一台（只有一台时无需手动选）
+		// 只有一台设备时才自动选中，多台留空避免误发给别人
+		if len(items) == 1 {
 			g.peerSel.SetSelected(items[0])
 			g.mountSel.SetSelected(items[0])
 		}
 	})
 
 	if len(peers) == 0 {
-		g.setStatus("未发现设备：确认对方已连接网络（点「连接网络」）")
+		g.setStatus("未发现设备：确认对方已连接网络（点「连接」）")
 		g.logf("[发现] 未发现设备。对方需连接同一接收码的网络")
+	} else if len(peers) == 1 {
+		g.setStatus("已发现 1 台设备，默认选中，可直接发送或挂载")
+		g.logf("[发现] 已发现 1 台设备，自动选中: %s", displayOf(peers[0]))
 	} else {
-		g.setStatus(fmt.Sprintf("发现 %d 台设备，已自动选中，可直接发送或挂载", len(peers)))
-		g.logf("[发现] 已发现 %d 台设备，默认选中: %s", len(peers), displayOf(peers[0]))
+		g.setStatus(fmt.Sprintf("发现 %d 台设备，请在「发送给 / 挂载设备」里选择目标", len(peers)))
+		g.logf("[发现] 发现 %d 台设备，请手动选择目标", len(peers))
 	}
 }
 

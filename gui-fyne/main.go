@@ -1,0 +1,786 @@
+// etf-fyne - etf 跨平台图形界面（macOS / Linux / Windows 通用）。
+// 功能与 Windows 的 walk 版一致：填文件接收码 → 连接网络 → 拖文件/选文件发送，
+// 同时开启接收监听。macOS/Linux 运行需 sudo/root（创建虚拟网卡）。
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/app"
+	"fyne.io/fyne/v2/container"
+	"fyne.io/fyne/v2/dialog"
+	"fyne.io/fyne/v2/driver/desktop"
+	"fyne.io/fyne/v2/widget"
+
+	"etf/core"
+)
+
+const defaultPort = "9321"
+
+type guiConfig struct {
+	Name        string `json:"name"`
+	SaveDir     string `json:"save_dir,omitempty"`
+	ShareDir    string `json:"share_dir,omitempty"`
+	SharePort   string `json:"share_port,omitempty"`
+	ShareRO     bool   `json:"share_ro,omitempty"`
+	MountTarget string `json:"mount_target,omitempty"`
+	MountDrive  string `json:"mount_drive,omitempty"`
+	ExitOnClose bool   `json:"exit_on_close,omitempty"` // true=点关闭直接退出；false(默认)=缩到托盘
+	ShareOn     bool   `json:"share_on,omitempty"`      // 共享开关状态：重启后自动恢复共享
+}
+
+func cfgPath() string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ".etf-gui.json"
+	}
+	return filepath.Join(home, ".etf-gui.json")
+}
+
+func loadCfg() guiConfig {
+	var c guiConfig
+	if b, err := os.ReadFile(cfgPath()); err == nil {
+		json.Unmarshal(b, &c)
+	}
+	return c
+}
+
+func saveCfg(c guiConfig) {
+	if b, err := json.MarshalIndent(c, "", "  "); err == nil {
+		os.WriteFile(cfgPath(), b, 0o644)
+	}
+}
+
+func dlDirOf() string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "etf-downloads"
+	}
+	return filepath.Join(home, "etf-downloads")
+}
+
+type fyneGUI struct {
+	w            fyne.Window
+	nameLE       *widget.Entry
+	saveLE       *widget.Entry
+	peerSel      *widget.Select
+	logTE        *widget.Entry
+	bar          *widget.ProgressBar
+	statusLB     *widget.Label
+	shareLE      *widget.Entry
+	sharePortLE  *widget.Entry
+	shareROCB    *widget.Check
+	shareBtn     *widget.Button
+	mountSel     *widget.Select
+	mountDriveLE *widget.Entry
+	shareSrv     *core.ShareServer
+
+	// 托盘
+	app           fyne.App
+	desk          desktop.App
+	trayReady     bool
+	trayHintShown bool
+	hidden        bool
+	exitOnClose   bool
+	shareOn       bool
+
+	mu       sync.Mutex
+	busy     bool
+	peers    []core.PeerInfo
+	receiver *core.ReceiveListener
+	localVIP string
+}
+
+// ui: 把 UI 更新调度到主线程（后台协程也安全）
+func (g *fyneGUI) ui(fn func()) { fyne.Do(fn) }
+
+func (g *fyneGUI) logf(format string, a ...any) {
+	msg := fmt.Sprintf(format, a...)
+	writeLog(msg)
+	now := time.Now().Format("15:04:05")
+	g.ui(func() {
+		g.logTE.Text += fmt.Sprintf("[%s] %s\n", now, msg)
+		g.logTE.CursorRow = len(g.logTE.Text)
+		g.logTE.Refresh()
+	})
+}
+
+func (g *fyneGUI) setStatus(s string) { g.ui(func() { g.statusLB.SetText(s) }) }
+func (g *fyneGUI) setBar(v float64)   { g.ui(func() { g.bar.SetValue(v) }) }
+func (g *fyneGUI) recvDir() string    { return g.saveLE.Text }
+
+func main() {
+	if os.Geteuid() != 0 && os.Getuid() != 0 && os.Getenv("etf_skip_root_hint") == "" {
+		// 非 root 也能启动，但组网需要 root 创建虚拟网卡
+		fmt.Println("提示: 建议用 sudo 运行以获得组网能力")
+	}
+
+	g := &fyneGUI{}
+	cfg := loadCfg()
+	g.exitOnClose = cfg.ExitOnClose
+	g.shareOn = cfg.ShareOn
+	// 文件日志：按天滚动，保留 7 天
+	openLogFile()
+	writeLog("===== etf 快传启动 =====")
+	os.MkdirAll(dlDirOf(), 0o755)
+	if cfg.SaveDir != "" {
+		os.MkdirAll(cfg.SaveDir, 0o755)
+	}
+
+	a := app.New()
+	w := a.NewWindow("etf 快传 - 文件互传工具")
+	w.Resize(fyne.NewSize(620, 640))
+	g.w = w
+
+	g.statusLB = widget.NewLabel("就绪。填好文件接收码 → 连接网络 → 拖文件即发。")
+	g.statusLB.Wrapping = fyne.TextWrapWord
+	g.nameLE = widget.NewEntry()
+	g.nameLE.PlaceHolder = "与对方约定一致的接收码"
+	g.nameLE.Text = cfg.Name
+	g.saveLE = widget.NewEntry()
+	g.saveLE.PlaceHolder = "默认: ~/" + filepath.Base(dlDirOf())
+	g.saveLE.Text = cfg.SaveDir
+	g.peerSel = widget.NewSelect([]string{}, nil)
+	g.shareLE = widget.NewEntry()
+	g.shareLE.PlaceHolder = "默认: 接收目录"
+	g.shareLE.Text = cfg.ShareDir
+	g.sharePortLE = widget.NewEntry()
+	g.sharePortLE.PlaceHolder = "9323"
+	g.sharePortLE.Text = cfg.SharePort
+	g.shareROCB = widget.NewCheck("只读（禁止远端写入）", nil)
+	g.shareROCB.Checked = cfg.ShareRO
+	g.mountSel = widget.NewSelect([]string{}, nil)
+	g.mountDriveLE = widget.NewEntry()
+	g.mountDriveLE.PlaceHolder = "Z"
+	g.mountDriveLE.Text = cfg.MountDrive
+	g.logTE = widget.NewMultiLineEntry()
+	g.logTE.PlaceHolder = "日志"
+	g.bar = widget.NewProgressBar()
+	g.shareBtn = widget.NewButton("开始共享（把本机目录发布给远端）", g.onShareToggle)
+
+	// 顶部：文件接收码（两个功能共用）
+	codeRow := container.NewBorder(nil, nil, widget.NewLabel("文件接收码:"), nil, g.nameLE)
+
+	// Tab 1：文件互传
+	dirRow := container.NewBorder(nil, nil, widget.NewLabel("接收目录:"), widget.NewButton("浏览…", g.onBrowseDir), g.saveLE)
+	peerRow := container.NewBorder(nil, nil, widget.NewLabel("发送给:"), widget.NewButton("刷新设备", g.onRefresh), g.peerSel)
+
+	dropHint := widget.NewLabel("⇩ 把文件拖进本窗口任意位置，松手即发送 ⇩\n（也可点击下方按钮选择文件）")
+	dropHint.TextStyle = fyne.TextStyle{Bold: true}
+	dropHint.Alignment = fyne.TextAlignCenter
+	dropBox := container.NewVBox(
+		container.NewCenter(dropHint),
+		widget.NewSeparator(),
+		container.NewGridWithColumns(2,
+			widget.NewButton("选择文件发送…", g.onBrowse),
+			widget.NewButton("连接网络", g.onConnectOnly),
+		),
+	)
+	tabFile := container.NewVBox(dirRow, peerRow, widget.NewSeparator(), dropBox)
+
+	// Tab 2：磁盘共享
+	shareDirRow := container.NewBorder(nil, nil, widget.NewLabel("共享目录:"), widget.NewButton("浏览…", g.onBrowseShareDir), g.shareLE)
+	shareCfgRow := container.NewHBox(
+		widget.NewLabel("端口:"),
+		container.NewGridWrap(fyne.NewSize(70, 36), g.sharePortLE),
+		g.shareROCB,
+	)
+	mountHint := widget.NewLabel("— 或挂载对方共享的目录为本机磁盘（选设备即可，IP 自动解析）—")
+	mountRow := container.NewBorder(nil, nil, widget.NewLabel("挂载设备:"), container.NewHBox(
+		widget.NewLabel("盘符"), container.NewGridWrap(fyne.NewSize(56, 36), g.mountDriveLE),
+		widget.NewButton("挂载", g.onMount), widget.NewButton("卸载", g.onUnmount)), g.mountSel)
+	tabShare := container.NewVBox(
+		shareDirRow, shareCfgRow, g.shareBtn,
+		widget.NewSeparator(),
+		mountHint, mountRow,
+	)
+
+	if cfg.MountTarget != "" {
+		g.mountSel.Selected = cfg.MountTarget // 恢复上次选择（刷新设备后会自动校正）
+	}
+
+	tabs := container.NewAppTabs(
+		container.NewTabItem("文件互传", tabFile),
+		container.NewTabItem("磁盘共享", tabShare),
+	)
+
+	logScroll := container.NewScroll(g.logTE)
+	logScroll.SetMinSize(fyne.NewSize(0, 130))
+
+	w.SetContent(container.NewBorder(
+		codeRow,
+		container.NewVBox(g.statusLB, g.bar, widget.NewSeparator(), widget.NewLabel("日志:"), logScroll),
+		nil, nil,
+		tabs,
+	))
+
+	// 整个窗口作为拖放区域
+	w.SetOnDropped(func(_ fyne.Position, uris []fyne.URI) {
+		var paths []string
+		for _, u := range uris {
+			if p := u.Path(); p != "" {
+				paths = append(paths, p)
+			}
+		}
+		if len(paths) > 0 {
+			g.send(paths)
+		}
+	})
+
+	g.logf("提示: macOS/Linux 需用 sudo 运行。接收目录: %s", dlDirOf())
+	g.logf("提示: 点窗口关闭按钮会缩到%s，仍在后台接收文件；点%s图标可重新打开。", trayLabel, trayLabel)
+
+	// 系统托盘（macOS 菜单栏）：关窗口不退出
+	g.initTray(a)
+
+	// 启动自动连接：接收码已配置时，打开窗口即自动组网并搜索设备
+	if cfg.Name != "" {
+		go func() {
+			time.Sleep(800 * time.Millisecond) // 等 Fyne 主循环起来再投递 UI 调用
+			if err := g.ensureNet(cfg.Name); err != nil {
+				g.setStatus("自动连接失败: " + err.Error())
+				return
+			}
+			g.refreshPeers()
+			// 上次开着共享：自动恢复，避免重启后挂载盘悄悄失效
+			if cfg.ShareOn && cfg.ShareDir != "" {
+				g.logf("[共享] 检测到共享开关开启，自动恢复…")
+				g.onShareToggle()
+			} else {
+				g.logf("[共享] 未自动恢复 share_on=%v share_dir=%q", cfg.ShareOn, cfg.ShareDir)
+			}
+		}()
+	}
+
+	w.ShowAndRun()
+}
+
+// validateSoft: 校验接收码
+func (g *fyneGUI) validateSoft() (name string, ok bool) {
+	if g.nameLE.Text == "" {
+		g.setStatus("请先填写文件接收码")
+		return "", false
+	}
+	return g.nameLE.Text, true
+}
+
+// ensureNet: 确保已组网（只组一次），并顺带开启接收监听
+func (g *fyneGUI) ensureNet(name string) error {
+	g.mu.Lock()
+	already := g.receiver != nil
+	g.mu.Unlock()
+	if already {
+		return nil
+	}
+	vip, err := core.EnsureNetwork(name, core.DefaultSecret, nil, 3, "", func(s string) { g.logf("%s", s) })
+	if err != nil {
+		return err
+	}
+	g.mu.Lock()
+	g.localVIP = vip
+	g.mu.Unlock()
+
+	rl, err := core.StartReceiver(defaultPort, g.recvDir(), func(msg string) {
+		g.logf("%s", msg)
+		// 单个文件落盘完成（"[接收] 名字（大小）← 路径"）：缩在托盘时弹系统通知
+		if strings.HasPrefix(msg, "[接收] ") && strings.Contains(msg, "←") {
+			g.notifyIfHidden("收到文件", msg)
+		}
+	})
+	if err != nil {
+		g.logf("[接收] 监听 %s 端口失败（不影响发送）: %v", defaultPort, err)
+	}
+	g.mu.Lock()
+	g.receiver = rl
+	g.mu.Unlock()
+	g.logf("[网络] 已连接，本机地址: %s（接收目录: %s）", vip, g.recvDir())
+	return nil
+}
+
+// refreshPeers: 发现网段内的可发送节点，填入下拉框
+func (g *fyneGUI) refreshPeers() {
+	g.mu.Lock()
+	vip := g.localVIP
+	g.mu.Unlock()
+	if vip == "" {
+		g.setStatus("尚未连接网络")
+		return
+	}
+	g.setStatus("正在搜索网络中的设备…")
+	peers := core.DiscoverPeers(vip+"/24", vip, defaultPort, func(s string) { g.logf("%s", s) })
+
+	g.mu.Lock()
+	g.peers = peers
+	g.mu.Unlock()
+
+	var items []string
+	for _, p := range peers {
+		items = append(items, displayOf(p))
+	}
+	g.ui(func() {
+		g.peerSel.Options = items
+		g.mountSel.Options = items
+		g.peerSel.Refresh()
+		g.mountSel.Refresh()
+		g.peerSel.ClearSelected()
+		g.mountSel.ClearSelected()
+		if len(items) > 0 {
+			// 自动选中第一台（只有一台时无需手动选）
+			g.peerSel.SetSelected(items[0])
+			g.mountSel.SetSelected(items[0])
+		}
+	})
+
+	if len(peers) == 0 {
+		g.setStatus("未发现设备：确认对方已连接网络（点「连接网络」）")
+		g.logf("[发现] 未发现设备。对方需连接同一接收码的网络")
+	} else {
+		g.setStatus(fmt.Sprintf("发现 %d 台设备，已自动选中，可直接发送或挂载", len(peers)))
+		g.logf("[发现] 已发现 %d 台设备，默认选中: %s", len(peers), displayOf(peers[0]))
+	}
+}
+
+func displayOf(p core.PeerInfo) string {
+	if p.Host != "" {
+		return fmt.Sprintf("%s (%s)", p.Host, p.IP)
+	}
+	return p.IP
+}
+
+// peerAddr: 从下拉框选中项解析 IP:端口
+func (g *fyneGUI) peerAddr(sel string) string {
+	for _, p := range g.peers {
+		if displayOf(p) == sel {
+			return core.NormalizeTo(p.IP + ":" + p.Port)
+		}
+	}
+	// 手动输入：可能直接是 IP 或 IP:端口
+	if sel != "" {
+		return core.NormalizeTo(sel)
+	}
+	return ""
+}
+
+// peerIP: 从下拉框选中项解析出设备虚拟 IP（挂载时端口另配）
+func (g *fyneGUI) peerIP(sel string) string {
+	// 优先从显示文本解析：「主机名 (10.x.x.x)」或纯 IP，不依赖下拉内部状态
+	if sel != "" {
+		if m := ipInTextRe.FindStringSubmatch(sel); m != nil {
+			return m[1]
+		}
+		if h, _, err := net.SplitHostPort(sel); err == nil {
+			return h
+		}
+		return strings.TrimSpace(sel)
+	}
+	// 下拉没有选中文本时兜底：只有一台设备就默认它
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if len(g.peers) == 1 {
+		return g.peers[0].IP
+	}
+	return ""
+}
+
+var ipInTextRe = regexp.MustCompile(`\((\d{1,3}(?:\.\d{1,3}){3})\)`)
+
+// send: 组网（若未连）+ 发送文件
+func (g *fyneGUI) send(paths []string) {
+	g.mu.Lock()
+	if g.busy {
+		g.mu.Unlock()
+		g.logf("正在传输中，请等待当前任务完成")
+		return
+	}
+	g.busy = true
+	g.mu.Unlock()
+
+	g.setStatus("正在连接网络…")
+	g.setBar(0)
+
+	go func() {
+		defer func() {
+			g.mu.Lock()
+			g.busy = false
+			g.mu.Unlock()
+		}()
+
+		name, ok := g.validateSoft()
+		if !ok {
+			return
+		}
+		if err := g.ensureNet(name); err != nil {
+			g.setStatus("连接失败: " + err.Error())
+			g.logf("[网络] 连接失败: %v", err)
+			return
+		}
+
+		// 还没发现过设备就先搜一轮
+		g.mu.Lock()
+		havePeers := len(g.peers) > 0
+		g.mu.Unlock()
+		if !havePeers {
+			g.refreshPeers()
+		}
+
+		sel := g.peerSel.Selected
+		g.mu.Lock()
+		peers := g.peers
+		g.mu.Unlock()
+		if sel == "" && len(peers) == 1 {
+			g.ui(func() { g.peerSel.SetSelected(displayOf(peers[0])) })
+			sel = displayOf(peers[0])
+		}
+		target := g.peerAddr(sel)
+		if target == "" {
+			g.setStatus("请选择要发送给的设备（或点击刷新设备）")
+			g.logf("[发送] 未选择目标设备，已取消")
+			return
+		}
+		saveCfg(g.currentCfg())
+
+		g.setStatus("发送中…")
+		start := time.Now()
+		err := core.SendFiles(target, paths, func(p core.SendProgress) {
+			switch {
+			case p.FileSize == -1:
+				g.logf("跳过(不存在): %s", p.File)
+			case p.FileSize == -2:
+				g.logf("跳过(暂不支持目录): %s", p.File)
+			case p.DoneFile:
+				g.logf("✔ 完成: %s（%s）", p.File, core.Human(p.FileSize))
+			default:
+				pct := float64(p.Done) / float64(max64(p.FileSize, 1))
+				g.setBar(pct)
+				g.setStatus(fmt.Sprintf("发送中 (%d/%d): %s  %d%%",
+					p.FileIdx+1, p.FileCount, p.File, int(pct*100)))
+			}
+		})
+		if err != nil {
+			g.setStatus("发送失败: " + err.Error())
+			g.logf("✘ 发送失败: %v", err)
+			return
+		}
+		g.setBar(1)
+		g.setStatus(fmt.Sprintf("完成 ✔ 共 %d 个文件，耗时 %.1f 秒", len(paths), time.Since(start).Seconds()))
+		g.logf("[发送] 全部完成 → %s（%.1f 秒）", target, time.Since(start).Seconds())
+	}()
+}
+
+func max64(a, b int64) int64 {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+func (g *fyneGUI) onBrowse() {
+	if _, ok := g.validateSoft(); !ok {
+		return
+	}
+	dlg := dialog.NewFileOpen(func(rc fyne.URIReadCloser, err error) {
+		if err != nil || rc == nil {
+			return
+		}
+		p := rc.URI().Path()
+		rc.Close()
+		g.send([]string{p})
+	}, g.w)
+	dlg.Resize(fyne.NewSize(700, 500))
+	dlg.Show()
+}
+
+// onBrowseDir: 选择接收文件保存目录
+func (g *fyneGUI) onBrowseDir() {
+	dlg := dialog.NewFolderOpen(func(lu fyne.ListableURI, err error) {
+		if err != nil || lu == nil {
+			return
+		}
+		dir := lu.Path()
+		g.ui(func() {
+			g.saveLE.Text = dir
+			g.saveLE.Refresh()
+		})
+		saveCfg(g.currentCfg())
+		g.logf("[接收] 保存目录已设置: %s（若已连接网络，下次连接后生效）", dir)
+	}, g.w)
+	dlg.Resize(fyne.NewSize(700, 500))
+	dlg.Show()
+}
+
+// onConnectOnly: 连接网络 + 自动发现节点
+func (g *fyneGUI) onConnectOnly() {
+	name, ok := g.validateSoft()
+	if !ok {
+		return
+	}
+	g.mu.Lock()
+	if g.busy {
+		g.mu.Unlock()
+		return
+	}
+	g.busy = true
+	g.mu.Unlock()
+	g.setStatus("正在连接网络…")
+	go func() {
+		defer func() {
+			g.mu.Lock()
+			g.busy = false
+			g.mu.Unlock()
+		}()
+		if err := g.ensureNet(name); err != nil {
+			g.setStatus("连接失败: " + err.Error())
+			return
+		}
+		g.refreshPeers()
+	}()
+}
+
+// onRefresh: 刷新设备列表（未连接则先连接）
+func (g *fyneGUI) onRefresh() {
+	g.mu.Lock()
+	busy, vip := g.busy, g.localVIP
+	g.mu.Unlock()
+	if busy {
+		return
+	}
+	if vip == "" {
+		name, ok := g.validateSoft()
+		if !ok {
+			return
+		}
+		g.mu.Lock()
+		g.busy = true
+		g.mu.Unlock()
+		go func() {
+			defer func() {
+				g.mu.Lock()
+				g.busy = false
+				g.mu.Unlock()
+			}()
+			if err := g.ensureNet(name); err != nil {
+				g.setStatus("连接失败: " + err.Error())
+				return
+			}
+			g.refreshPeers()
+		}()
+		return
+	}
+	g.mu.Lock()
+	g.busy = true
+	g.mu.Unlock()
+	go func() {
+		defer func() {
+			g.mu.Lock()
+			g.busy = false
+			g.mu.Unlock()
+		}()
+		g.refreshPeers()
+	}()
+}
+
+/* ---------------- 磁盘共享 ---------------- */
+
+func (g *fyneGUI) shareDir() string {
+	if d := strings.TrimSpace(g.shareLE.Text); d != "" {
+		return d
+	}
+	return g.recvDir()
+}
+
+func (g *fyneGUI) sharePort() string {
+	if p := strings.TrimSpace(g.sharePortLE.Text); p != "" {
+		return p
+	}
+	return "9323"
+}
+
+func (g *fyneGUI) mountDrive() string {
+	if d := strings.TrimSpace(g.mountDriveLE.Text); d != "" {
+		return d
+	}
+	return "Z"
+}
+
+// currentCfg: 汇总界面上所有配置项，避免各处只写局部字段而覆盖丢失其他项
+func (g *fyneGUI) currentCfg() guiConfig {
+	c := guiConfig{}
+	if g.nameLE != nil {
+		c.Name = g.nameLE.Text
+	}
+	if g.saveLE != nil {
+		c.SaveDir = g.saveLE.Text
+	}
+	if g.shareLE != nil {
+		c.ShareDir = g.shareLE.Text
+	}
+	if g.sharePortLE != nil {
+		c.SharePort = g.sharePort()
+	}
+	if g.shareROCB != nil {
+		c.ShareRO = g.shareROCB.Checked
+	}
+	if g.mountSel != nil {
+		c.MountTarget = g.mountSel.Selected
+	}
+	if g.mountDriveLE != nil {
+		c.MountDrive = g.mountDrive()
+	}
+	c.ExitOnClose = g.exitOnClose
+	c.ShareOn = g.shareOn
+	return c
+}
+
+func (g *fyneGUI) persistShareCfg() {
+	saveCfg(g.currentCfg())
+}
+
+// onBrowseShareDir: 选择要共享的目录
+func (g *fyneGUI) onBrowseShareDir() {
+	dlg := dialog.NewFolderOpen(func(lu fyne.ListableURI, err error) {
+		if err != nil || lu == nil {
+			return
+		}
+		dir := lu.Path()
+		g.ui(func() {
+			g.shareLE.Text = dir
+			g.shareLE.Refresh()
+		})
+		g.persistShareCfg()
+		g.logf("[共享] 共享目录已设置: %s", dir)
+	}, g.w)
+	dlg.Resize(fyne.NewSize(700, 500))
+	dlg.Show()
+}
+
+// onShareToggle: 开始 / 停止共享
+func (g *fyneGUI) onShareToggle() {
+	if g.shareSrv != nil {
+		g.shareSrv.Stop()
+		g.shareSrv = nil
+		g.shareOn = false
+		saveCfg(g.currentCfg())
+		g.ui(func() { g.shareBtn.SetText("开始共享") })
+		g.logf("[共享] 已停止")
+		return
+	}
+	name, ok := g.validateSoft()
+	if !ok {
+		return
+	}
+	g.mu.Lock()
+	if g.busy {
+		g.mu.Unlock()
+		g.logf("[共享] 未开始：程序正忙")
+		return
+	}
+	g.busy = true
+	g.mu.Unlock()
+	g.ui(func() { g.shareBtn.Disable() })
+	g.setStatus("正在连接网络…")
+	go func() {
+		defer func() {
+			g.mu.Lock()
+			g.busy = false
+			g.mu.Unlock()
+			g.ui(func() { g.shareBtn.Enable() })
+		}()
+		if err := g.ensureNet(name); err != nil {
+			g.setStatus("连接失败: " + err.Error())
+			return
+		}
+		g.mu.Lock()
+		vip := g.localVIP
+		g.mu.Unlock()
+
+		dir, port, ro := g.shareDir(), g.sharePort(), g.shareROCB.Checked
+		srv, err := core.StartShare(vip, port, dir, core.DefaultSecret, ro, g.logf)
+		if err != nil {
+			g.logf("[共享] 失败: %v", err)
+			g.setStatus("共享失败: " + err.Error())
+			return
+		}
+		g.mu.Lock()
+		g.shareSrv = srv
+		g.mu.Unlock()
+		g.shareOn = true
+		g.persistShareCfg()
+		g.ui(func() { g.shareBtn.SetText("停止共享") })
+		g.setStatus(fmt.Sprintf("共享中: %s ← %s", dir, srv.Addr))
+		g.logf("[共享] 对方挂载: Finder ⌘K 输入 %s（用户 etf）", srv.Addr)
+	}()
+}
+
+// onMount: 把选中的远端设备共享挂载为本机磁盘（IP 由设备自动解析）
+func (g *fyneGUI) onMount() {
+	name, ok := g.validateSoft()
+	if !ok {
+		return
+	}
+	g.mu.Lock()
+	vip := g.localVIP
+	hasPeers := len(g.peers) > 0
+	if g.busy {
+		g.mu.Unlock()
+		return
+	}
+	g.busy = true
+	g.mu.Unlock()
+
+	go func() {
+		defer func() {
+			g.mu.Lock()
+			g.busy = false
+			g.mu.Unlock()
+		}()
+		if vip == "" {
+			g.setStatus("正在连接网络…")
+			if err := g.ensureNet(name); err != nil {
+				g.setStatus("连接失败: " + err.Error())
+				return
+			}
+		}
+		if !hasPeers {
+			g.refreshPeers() // 顺带把两个下拉都填好并自动选中第一台
+		}
+		ip := g.peerIP(g.mountSel.Selected)
+		if ip == "" {
+			g.logf("[挂载] 未找到可挂载设备: sel=%q peers=%d", g.mountSel.Selected, len(g.peers))
+			g.setStatus("未找到可挂载的设备，请确认对方已开启「开始共享」")
+			return
+		}
+		addr := ip + ":" + g.sharePort()
+		g.setStatus("正在挂载 " + addr + "…")
+		res, err := core.MountRemote(addr, core.DefaultSecret, g.mountDrive(), g.logf)
+		if err != nil {
+			g.logf("[挂载] ✘ %v", err)
+			g.setStatus("挂载失败: " + err.Error())
+			return
+		}
+		g.logf("[挂载] %s", res)
+		g.setStatus(res)
+	}()
+}
+
+// onUnmount: 卸载挂载的磁盘
+func (g *fyneGUI) onUnmount() {
+	go func() {
+		res, err := core.UnmountRemote(g.mountDrive(), g.logf)
+		if err != nil {
+			g.logf("[卸载] ✘ %v", err)
+			g.setStatus("卸载失败: " + err.Error())
+			return
+		}
+		g.logf("[卸载] %s", res)
+		g.setStatus(res)
+	}()
+}

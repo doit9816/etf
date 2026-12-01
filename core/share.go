@@ -1,0 +1,213 @@
+// core/share.go - 网络磁盘共享（WebDAV）：把本地目录发布到虚拟网，
+// 供远端挂载为本地磁盘。GUI 与 CLI 共用。
+package core
+
+import (
+	"fmt"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"runtime"
+
+	"golang.org/x/net/webdav"
+)
+
+// ShareServer: 一个运行中的磁盘共享服务
+type ShareServer struct {
+	listener net.Listener
+	srv      *http.Server
+	Addr     string // 实际监听地址 http://vip:port
+	Dir      string
+}
+
+// StartShare: 发布本地目录为 WebDAV 共享。
+//
+//	vip:      本机虚拟 IP（空则监听所有网卡，不推荐）
+//	port:     监听端口，如 "9323"
+//	dir:      要共享的本地目录
+//	password: 访问密码（挂载端用户名固定 etf）
+//	readonly: true 时禁止远端写入/删除
+func StartShare(vip, port, dir, password string, readonly bool, logf func(string, ...any)) (*ShareServer, error) {
+	say := func(f string, a ...any) {
+		if logf != nil {
+			logf(f, a...)
+		}
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, err
+	}
+	if st, err := os.Stat(abs); err != nil || !st.IsDir() {
+		return nil, fmt.Errorf("共享目录不存在或不是目录: %s", abs)
+	}
+	if password == "" {
+		password = DefaultSecret
+	}
+
+	dav := &webdav.Handler{
+		FileSystem: webdav.Dir(abs),
+		LockSystem: webdav.NewMemLS(),
+	}
+	readonlyMethods := map[string]bool{
+		"PUT": true, "MKCOL": true, "DELETE": true,
+		"COPY": true, "MOVE": true, "PROPPATCH": true, "POST": true,
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		user, pwd, ok := r.BasicAuth()
+		if !ok || user != "etf" || pwd != password {
+			w.Header().Set("WWW-Authenticate", `Basic realm="etf share"`)
+			http.Error(w, "401 unauthorized", http.StatusUnauthorized)
+			return
+		}
+		if readonly && readonlyMethods[r.Method] {
+			http.Error(w, "403 read-only share", http.StatusForbidden)
+			return
+		}
+		dav.ServeHTTP(w, r)
+	})
+
+	// 仅监听虚拟网卡，避免暴露到物理网/公网
+	addr := net.JoinHostPort(vip, port)
+	if vip == "" {
+		addr = "0.0.0.0:" + port
+	}
+	l, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	s := &ShareServer{
+		listener: l,
+		Addr:     "http://" + l.Addr().String(),
+		Dir:      abs,
+	}
+	s.srv = &http.Server{Handler: mux}
+	go func() {
+		if err := s.srv.Serve(l); err != nil && err != http.ErrServerClosed {
+			say("[共享] 服务异常退出: %v", err)
+		}
+	}()
+	say("[共享] 目录已发布: %s%s", abs, roMark(readonly))
+	say("[共享] 挂载地址: %s（用户 etf，密码=网络秘钥）", s.Addr)
+	return s, nil
+}
+
+func roMark(ro bool) string {
+	if ro {
+		return "（只读）"
+	}
+	return ""
+}
+
+// Stop: 停止共享
+func (s *ShareServer) Stop() {
+	if s == nil || s.srv == nil {
+		return
+	}
+	s.srv.Close()
+}
+
+// MountRemote: 把远端 etf 共享挂载为本机磁盘。
+//
+//	Windows: net use <drive>: http://host:port/（返回盘符）
+//	darwin:  osascript mount volume（挂载到 /Volumes/）
+//	其他平台: 返回说明文字
+func MountRemote(hostPort, password, drive string, logf func(string, ...any)) (string, error) {
+	say := func(f string, a ...any) {
+		if logf != nil {
+			logf(f, a...)
+		}
+	}
+	host, port := splitHostPortDefault(hostPort, "9323")
+	httpURL := fmt.Sprintf("http://%s:%s/", host, port)
+	if password == "" {
+		password = DefaultSecret
+	}
+
+	switch runtime.GOOS {
+	case "windows":
+		ensureWebClient(say)
+		drive = stringsMapDrive(drive)
+		out, err := runCmd("net", "use", drive+":", httpURL, "/user:etf", password, "/persistent:no")
+		if err != nil {
+			return "", fmt.Errorf("%v: %s", err, tailLine(out))
+		}
+		return fmt.Sprintf("已挂载 %s ← %s", drive+":", httpURL), nil
+	case "darwin":
+		// 新版 macOS 不接受 webdav:// 协议头，须用 http://；
+		// 密码经 net/url 转义，避免 # @ 等字符截断 URL
+		u := &url.URL{
+			Scheme: "http",
+			User:   url.UserPassword("etf", password),
+			Host:   net.JoinHostPort(host, port),
+			Path:   "/",
+		}
+		out, err := runCmd("osascript", "-e", fmt.Sprintf(`mount volume "%s"`, u.String()))
+		if err != nil {
+			return "", fmt.Errorf("%v: %s", err, tailLine(out))
+		}
+		// macOS 默认用 IP 作卷名，改成可读名称（失败只记日志，不影响挂载）
+		renameWebDAVMount("etf 快传", say)
+		return fmt.Sprintf("已挂载 /Volumes/etf 快传 ← %s（Finder 侧边栏可见）", httpURL), nil
+	default:
+		return "", fmt.Errorf("当前系统请手动挂载: mkdir /mnt/etf && mount -t davfs %s /mnt/etf", httpURL)
+	}
+}
+
+// UnmountRemote: 卸载挂载的共享磁盘
+func UnmountRemote(drive string, logf func(string, ...any)) (string, error) {
+	switch runtime.GOOS {
+	case "windows":
+		drive = stringsMapDrive(drive)
+		out, err := runCmd("net", "use", drive+":", "/delete", "/y")
+		if err != nil {
+			return "", fmt.Errorf("%v: %s", err, tailLine(out))
+		}
+		return drive + ": 已卸载", nil
+	case "darwin":
+		mp, _ := findWebdavMount()
+		if mp == "" {
+			return "", fmt.Errorf("未发现 WebDAV 挂载")
+		}
+		out, err := runCmd("umount", mp)
+		if err != nil {
+			return "", fmt.Errorf("%v: %s", err, tailLine(out))
+		}
+		return mp + " 已卸载", nil
+	default:
+		return "", fmt.Errorf("请手动 umount")
+	}
+}
+
+// ensureWebClient: 确保 Windows 的 WebClient(WebDAV 重定向) 服务可用并解除默认限制
+func ensureWebClient(say func(string, ...any)) {
+	// 服务未启动则启动（GUI 以管理员运行时可用）
+	if out, err := runCmd("sc", "query", "WebClient"); err != nil || !contains(out, "RUNNING") {
+		runCmd("sc", "config", "WebClient", "start=", "demand")
+		runCmd("net", "start", "WebClient")
+		say("[挂载] 已启动 WebClient 服务")
+	}
+	// 管理员进程挂载的盘对普通权限资源管理器也可见
+	if out, err := runCmd("reg", "query",
+		`HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System`,
+		"/v", "EnableLinkedConnections"); err != nil || !contains(out, "0x1") {
+		runCmd("reg", "add", `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System`,
+			"/v", "EnableLinkedConnections", "/t", "REG_DWORD", "/d", "1", "/f")
+		say("[挂载] 已启用 EnableLinkedConnections（挂载盘资源管理器可见）")
+	}
+	// 解除 BasicAuth 与大文件限制（管理员）
+	if out, err := runCmd("reg", "query",
+		`HKLM\SYSTEM\CurrentControlSet\Services\WebClient\Parameters`,
+		"/v", "BasicAuthLevel"); err != nil || !contains(out, "0x2") {
+		runCmd("reg", "add", `HKLM\SYSTEM\CurrentControlSet\Services\WebClient\Parameters`,
+			"/v", "BasicAuthLevel", "/t", "REG_DWORD", "/d", "2", "/f")
+		runCmd("reg", "add", `HKLM\SYSTEM\CurrentControlSet\Services\WebClient\Parameters`,
+			"/v", "FileSizeLimitInBytes", "/t", "REG_DWORD", "/d", "4294967295", "/f")
+		runCmd("net", "stop", "WebClient")
+		runCmd("net", "start", "WebClient")
+		say("[挂载] 已解除 WebDAV 认证与文件大小限制")
+	}
+}

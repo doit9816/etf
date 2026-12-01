@@ -1,0 +1,451 @@
+// Package core - etf 共享核心：文件传输协议 + 自动组网
+// 被 CLI (etf.exe) 与 GUI (etf-gui.exe) 共同使用
+package core
+
+import (
+	"bufio"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+const magic = "ETF1"
+
+type fileInfo struct {
+	Name string `json:"name"`
+	Size int64  `json:"size"`
+}
+
+type header struct {
+	Op    string     `json:"op"`
+	Files []fileInfo `json:"files"`
+}
+
+// SendProgress: 发送进度回调数据（DoneFile=true 表示该文件传完）
+type SendProgress struct {
+	Addr      string
+	File      string
+	FileIdx   int // 从 0 开始
+	FileCount int
+	Done      int64
+	FileSize  int64
+	DoneFile  bool
+}
+
+// SendFiles: 连接对端并按 etf 协议发送文件，进度通过 cb 回调（可为 nil）
+func SendFiles(addr string, paths []string, cb func(SendProgress)) error {
+	report := func(p SendProgress) {
+		if cb != nil {
+			cb(p)
+		}
+	}
+
+	var files []fileInfo
+	var valid []string
+	for _, p := range paths {
+		st, err := os.Stat(p)
+		if err != nil {
+			report(SendProgress{File: p, DoneFile: true, FileSize: -1}) // 不存在
+			continue
+		}
+		if st.IsDir() {
+			report(SendProgress{File: p, DoneFile: true, FileSize: -2}) // 目录
+			continue
+		}
+		files = append(files, fileInfo{Name: filepath.Base(p), Size: st.Size()})
+		valid = append(valid, p)
+	}
+	if len(files) == 0 {
+		return fmt.Errorf("没有可发送的文件")
+	}
+
+	conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
+	if err != nil {
+		return fmt.Errorf("连接 %s 失败: %v（确认对方已连接网络且接收功能已开启、地址正确）", addr, err)
+	}
+	defer conn.Close()
+
+	hb, _ := json.Marshal(header{Op: "send", Files: files})
+	w := bufio.NewWriterSize(conn, 1<<20)
+	w.WriteString(magic)
+	binary.Write(w, binary.BigEndian, uint32(len(hb)))
+	w.Write(hb)
+
+	for i, f := range files {
+		src, err := os.Open(valid[i])
+		if err != nil {
+			return fmt.Errorf("打开失败 %s: %v", valid[i], err)
+		}
+		var done int64
+		buf := make([]byte, 1<<20)
+		for {
+			n, rerr := src.Read(buf)
+			if n > 0 {
+				if _, werr := w.Write(buf[:n]); werr != nil {
+					src.Close()
+					return fmt.Errorf("发送失败 (%s): %v", f.Name, werr)
+				}
+				done += int64(n)
+				report(SendProgress{Addr: addr, File: f.Name, FileIdx: i, FileCount: len(files), Done: done, FileSize: f.Size})
+			}
+			if rerr == io.EOF {
+				break
+			}
+			if rerr != nil {
+				src.Close()
+				return fmt.Errorf("读取失败 (%s): %v", f.Name, rerr)
+			}
+		}
+		src.Close()
+		report(SendProgress{Addr: addr, File: f.Name, FileIdx: i, FileCount: len(files), Done: f.Size, FileSize: f.Size, DoneFile: true})
+	}
+	if err := w.Flush(); err != nil {
+		return fmt.Errorf("发送失败: %v", err)
+	}
+	// 等接收端 ACK：只有对方完整收到全部字节才算成功
+	conn.SetReadDeadline(time.Now().Add(60 * time.Second))
+	ack := make([]byte, 4)
+	if _, err := io.ReadFull(conn, ack); err != nil || string(ack) != "ACK1" {
+		return fmt.Errorf("对端未确认完整接收（链路丢包或对端中途退出），请重试")
+	}
+	return nil
+}
+
+// ReceiveListener: 接收端监听器
+type ReceiveListener struct {
+	ln net.Listener
+}
+
+// PeerInfo: 发现的可发送对端节点
+type PeerInfo struct {
+	IP   string
+	Host string
+	Port string
+}
+
+// discoverReply: 节点发现应答
+type discoverReply struct {
+	Host string `json:"host"`
+	Port string `json:"port"`
+}
+
+// CleanHostname: 清理实例 hostname 里 etf 附加的唯一化后缀（xxx-etf<pid>-<uid> → xxx）
+func CleanHostname(h string) string {
+	if i := strings.LastIndex(h, "-etf"); i > 0 {
+		tail := h[i+4:]
+		if len(tail) > 0 && isDigits(tail) {
+			return h[:i]
+		}
+	}
+	return h
+}
+
+func isDigits(s string) bool {
+	for _, c := range s {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return len(s) > 0
+}
+
+// DiscoverPeers: 找出虚拟网络里运行 etf receive 的可发送节点。
+// DLL 模式优先从实例路由表读取节点列表（组网后路由同步需数秒，会自动等待重试），
+// 再逐个用发现握手确认对端 receive 在运行；非 DLL 模式回退为扫描 subnet /24。
+func DiscoverPeers(subnet, selfIP, port string, logf func(string)) []PeerInfo {
+	// 方式一：路由表（DLL 模式，瞬时且精确）
+	if len(InstanceInfos()) > 0 {
+		var cands []PeerInfo
+		for i := 0; i < 6 && len(cands) == 0; i++ {
+			if i > 0 {
+				time.Sleep(2 * time.Second) // 等路由表同步
+			}
+			cands = peersFromRoutes(selfIP)
+		}
+		if len(cands) > 0 {
+			if logf != nil {
+				logf(fmt.Sprintf("[发现] 网络内共 %d 台设备，正在确认哪些可接收文件...", len(cands)))
+			}
+			var out []PeerInfo
+			// 组网刚完成时转发路径可能未就绪，重试几轮
+			for round := 0; round < 3 && len(out) == 0; round++ {
+				if round > 0 {
+					time.Sleep(3 * time.Second)
+				}
+				out = nil
+				for _, c := range cands {
+					if pi, ok := probeDiscoverHandshake(c.IP, port); ok {
+						out = append(out, pi)
+					}
+				}
+			}
+			sortPeers(out)
+			if logf != nil {
+				logf(fmt.Sprintf("[发现] 确认完成，%d 台设备可接收文件", len(out)))
+			}
+			return out
+		}
+		if logf != nil {
+			logf("[发现] 暂未发现其他在线设备")
+		}
+		return nil
+	}
+
+	// 方式二：网段扫描（外部 easytier-core 模式兜底）
+	ip := net.ParseIP(selfIP).To4()
+	if ip == nil {
+		return nil
+	}
+	base := binary.BigEndian.Uint32(ip)
+	base &^= 0xff // 取 /24 网段
+	self := binary.BigEndian.Uint32(ip)
+
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 16)
+	var results []PeerInfo
+
+	for i := uint32(1); i <= 254; i++ {
+		idx := base | i
+		if idx == self {
+			continue
+		}
+		wg.Add(1)
+		go func(idx uint32) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			ipb := make(net.IP, 4)
+			binary.BigEndian.PutUint32(ipb, idx)
+			if pi, ok := probeDiscoverHandshake(ipb.String(), port); ok {
+				mu.Lock()
+				results = append(results, pi)
+				mu.Unlock()
+			}
+		}(idx)
+	}
+	wg.Wait()
+	sortPeers(results)
+	if logf != nil {
+		logf(fmt.Sprintf("[发现] 扫描完成，%d 台设备可接收文件", len(results)))
+	}
+	return results
+}
+
+func sortPeers(p []PeerInfo) {
+	sort.Slice(p, func(a, b int) bool { return p[a].IP < p[b].IP })
+}
+
+// probeDiscoverHandshake: 对单个候选节点做发现握手，确认 etf receive 在运行
+func probeDiscoverHandshake(cand, port string) (PeerInfo, bool) {
+	conn, err := net.DialTimeout("tcp", net.JoinHostPort(cand, port), 3*time.Second)
+	if err != nil {
+		return PeerInfo{}, false
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(2 * time.Second))
+	hb, _ := json.Marshal(header{Op: "discover"})
+	w := bufio.NewWriter(conn)
+	w.WriteString(magic)
+	binary.Write(w, binary.BigEndian, uint32(len(hb)))
+	w.Write(hb)
+	if w.Flush() != nil {
+		return PeerInfo{}, false
+	}
+	// 应答带 magic 前缀，先读 magic 再读长度
+	m := make([]byte, 4)
+	if _, err := io.ReadFull(conn, m); err != nil || string(m) != magic {
+		return PeerInfo{}, false
+	}
+	var rlen uint32
+	if err := binary.Read(conn, binary.BigEndian, &rlen); err != nil || rlen > 4096 {
+		return PeerInfo{}, false
+	}
+	rb := make([]byte, rlen)
+	if _, err := io.ReadFull(conn, rb); err != nil {
+		return PeerInfo{}, false
+	}
+	var rep discoverReply
+	if json.Unmarshal(rb, &rep) != nil {
+		return PeerInfo{}, false
+	}
+	return PeerInfo{IP: cand, Host: rep.Host, Port: rep.Port}, true
+}
+
+// StartReceiver: 监听端口等待文件，收到后保存到 outDir，事件通过 onEvent 输出（可为 nil）
+
+// StartReceiver: 监听端口等待文件，收到后保存到 outDir（自动创建），事件通过 onEvent 输出（可为 nil）
+func StartReceiver(port, outDir string, onEvent func(msg string)) (*ReceiveListener, error) {
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		return nil, err
+	}
+	ln, err := net.Listen("tcp", ":"+port)
+	if err != nil {
+		return nil, err
+	}
+	rl := &ReceiveListener{ln: ln}
+	say := func(format string, a ...any) {
+		if onEvent != nil {
+			onEvent(fmt.Sprintf(format, a...))
+		}
+	}
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go handleConn(conn, outDir, say)
+		}
+	}()
+	return rl, nil
+}
+
+// Stop: 关闭监听
+func (rl *ReceiveListener) Stop() {
+	if rl.ln != nil {
+		rl.ln.Close()
+	}
+}
+
+// Addr: 监听地址
+func (rl *ReceiveListener) Addr() string { return rl.ln.Addr().String() }
+
+func handleConn(conn net.Conn, outDir string, say func(string, ...any)) {
+	defer conn.Close()
+	remote := conn.RemoteAddr().String()
+	br := bufio.NewReader(conn)
+
+	m := make([]byte, 4)
+	if _, err := io.ReadFull(br, m); err != nil || string(m) != magic {
+		return
+	}
+	var hlen uint32
+	if err := binary.Read(br, binary.BigEndian, &hlen); err != nil {
+		return
+	}
+	hb := make([]byte, hlen)
+	if _, err := io.ReadFull(br, hb); err != nil {
+		return
+	}
+	var h header
+	if err := json.Unmarshal(hb, &h); err != nil {
+		return
+	}
+
+	// 节点发现握手：应答主机名后关闭
+	if h.Op == "discover" {
+		host, _ := os.Hostname()
+		port := "9321"
+		if _, p, err := net.SplitHostPort(conn.LocalAddr().String()); err == nil {
+			port = p
+		}
+		rb, _ := json.Marshal(discoverReply{Host: host, Port: port})
+		w := bufio.NewWriter(conn)
+		w.WriteString(magic)
+		binary.Write(w, binary.BigEndian, uint32(len(rb)))
+		w.Write(rb)
+		w.Flush()
+		return
+	}
+
+	var total int64
+	for _, f := range h.Files {
+		total += f.Size
+	}
+	say("[接收] 来自 %s：共 %d 个文件，%s", remote, len(h.Files), Human(total))
+
+	for _, f := range h.Files {
+		if err := recvFile(br, outDir, f, say); err != nil {
+			say("[接收] 失败: %s %v", f.Name, err)
+			return
+		}
+	}
+	// 回 ACK：发送端收到后才确认完成（保证端到端完整性）。
+	// 虚拟链路可能丢包，连续多发几次，发送端收到第一份即成功。
+	for i := 0; i < 5; i++ {
+		if _, err := conn.Write([]byte("ACK1")); err != nil {
+			break
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+	say("[接收] 全部完成 ✔")
+}
+
+func recvFile(r io.Reader, outDir string, f fileInfo, say func(string, ...any)) error {
+	name := filepath.Base(strings.ReplaceAll(f.Name, "\\", "/")) // 防路径穿越
+	dst := uniquePath(filepath.Join(outDir, name))
+	out, err := os.Create(dst)
+	if err != nil {
+		return err
+	}
+	defer out.Close()
+
+	var done int64
+	buf := make([]byte, 1<<20)
+	for done < f.Size {
+		n, err := r.Read(buf)
+		if n > 0 {
+			if _, werr := out.Write(buf[:n]); werr != nil {
+				return werr
+			}
+			done += int64(n)
+		}
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if done < f.Size {
+		return fmt.Errorf("传输不完整: 实收 %d/%d 字节（链路丢包，请重试）", done, f.Size)
+	}
+	out.Sync()
+	say("[接收] %s（%s）← %s", name, Human(f.Size), dst)
+	return nil
+}
+
+func uniquePath(p string) string {
+	if _, err := os.Stat(p); os.IsNotExist(err) {
+		return p
+	}
+	for i := 1; ; i++ {
+		ext := filepath.Ext(p)
+		np := fmt.Sprintf("%s(%d)%s", strings.TrimSuffix(p, ext), i, ext)
+		if _, err := os.Stat(np); os.IsNotExist(err) {
+			return np
+		}
+	}
+}
+
+// NormalizeTo: 地址标准化，缺端口补默认 9321
+func NormalizeTo(addr string) string {
+	addr = strings.TrimPrefix(addr, "tcp://")
+	if !strings.Contains(addr, ":") {
+		return addr + ":9321"
+	}
+	return addr
+}
+
+// Human: 人类可读大小
+func Human(n int64) string {
+	const k = 1024
+	switch {
+	case n >= k*k*k:
+		return fmt.Sprintf("%.2fGB", float64(n)/k/k/k)
+	case n >= k*k:
+		return fmt.Sprintf("%.2fMB", float64(n)/k/k)
+	case n >= k:
+		return fmt.Sprintf("%.1fKB", float64(n)/k)
+	}
+	return fmt.Sprintf("%dB", n)
+}

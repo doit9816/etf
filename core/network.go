@@ -1,0 +1,343 @@
+package core
+
+import (
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+// 内置免费共享节点（社区维护，来自 EasyTier 官方 Discussion #1848 等来源），
+// 启动时自动测速筛选，也可用 --nodes / GUI 中追加
+var BuiltinNodes = []string{
+	"tcp://39.108.52.138:11010",          // 社区共享（阿里云）
+	"tcp://8.148.29.206:11010",           // 社区共享（阿里云）
+	"tcp://et-hk.clickor.click:11010",    // 香港中转
+	"tcp://us01.225284.xyz:11010",        // 美国大带宽
+	"tcp://easytier-us.slarker.me:11010", // slarker 自建
+	"tcp://sh.vomiku.com:7910",           // qt-easy-tier 项目收集
+	"tcp://boi.de5.net:11010",            // qt-easy-tier 项目收集
+	"tcp://c.oee.icu:60006",              // qt-easy-tier 项目收集
+	"tcp://easytier.weiai.org.cn:11010",  // qt-easy-tier 项目收集
+	"tcp://154.9.255.133:11010",          // qt-easy-tier 项目收集
+}
+
+type nodeLat struct {
+	Addr string
+	Ms   float64 // -1 表示不通
+}
+
+// exeDir: 主程序所在目录（内置核心查找位置）
+func exeDir() string {
+	exe, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	return filepath.Dir(exe)
+}
+
+// findBundledBin: 查找程序目录下的内置核心（优先中性名 etfnet-*，兼容原名）
+func findBundledBin(names ...string) (string, bool) {
+	dir := exeDir()
+	if dir == "" {
+		return "", false
+	}
+	for _, n := range names {
+		p := filepath.Join(dir, n)
+		if st, err := os.Stat(p); err == nil && !st.IsDir() {
+			return p, true
+		}
+	}
+	return "", false
+}
+
+func easytierCoreBin() string {
+	if runtime.GOOS == "windows" {
+		if p, ok := findBundledBin("etfnet-core.exe", "easytier-core.exe"); ok {
+			return p
+		}
+		return "easytier-core.exe"
+	}
+	if p, ok := findBundledBin("etfnet-core", "easytier-core"); ok {
+		return p
+	}
+	return "easytier-core"
+}
+
+func easytierCliBin() string {
+	if runtime.GOOS == "windows" {
+		if p, ok := findBundledBin("etfnet-cli.exe", "easytier-cli.exe"); ok {
+			return p
+		}
+		return "easytier-cli.exe"
+	}
+	if p, ok := findBundledBin("etfnet-cli", "easytier-cli"); ok {
+		return p
+	}
+	return "easytier-cli"
+}
+
+/* ---------------- 节点测速 ---------------- */
+
+func probeNode(addr string, timeout time.Duration) nodeLat {
+	host, port, err := parseNodeAddr(addr)
+	if err != nil {
+		return nodeLat{addr, -1}
+	}
+	start := time.Now()
+	conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, port), timeout)
+	if err != nil {
+		return nodeLat{addr, -1}
+	}
+	conn.Close()
+	return nodeLat{addr, float64(time.Since(start).Microseconds()) / 1000.0}
+}
+
+func parseNodeAddr(addr string) (host, port string, err error) {
+	addr = strings.TrimPrefix(addr, "tcp://")
+	addr = strings.TrimPrefix(addr, "udp://")
+	return net.SplitHostPort(addr)
+}
+
+// 并发探测所有候选节点，按延迟排序（不通的排最后）
+func probeNodes(nodes []string) []nodeLat {
+	results := make([]nodeLat, len(nodes))
+	var wg sync.WaitGroup
+	for i, n := range nodes {
+		wg.Add(1)
+		go func(i int, n string) {
+			defer wg.Done()
+			results[i] = probeNode(n, 3*time.Second)
+		}(i, n)
+	}
+	wg.Wait()
+	sort.Slice(results, func(a, b int) bool {
+		if results[a].Ms < 0 {
+			return false
+		}
+		if results[b].Ms < 0 {
+			return true
+		}
+		return results[a].Ms < results[b].Ms
+	})
+	return results
+}
+
+// ProbeNodes: 对外暴露的节点测速（CLI probe / GUI 均可用）
+func ProbeNodes(nodes []string) []NodeLat {
+	r := probeNodes(nodes)
+	out := make([]NodeLat, len(r))
+	for i, n := range r {
+		out[i] = NodeLat(n)
+	}
+	return out
+}
+
+// NodeLat: 节点测速结果
+type NodeLat struct {
+	Addr string
+	Ms   float64
+}
+
+/* ---------------- 组网控制 ---------------- */
+
+func easytierRunning() bool {
+	return cliCmd("node").Run() == nil
+}
+
+// cliCmd: 调 etfnet-cli 且不弹控制台窗口（GUI 里调用时黑窗口会闪一下）
+func cliCmd(args ...string) *exec.Cmd {
+	cmd := exec.Command(easytierCliBin(), args...)
+	cmd.SysProcAttr = hideWindowAttr()
+	return cmd
+}
+
+var vipRe = regexp.MustCompile(`Virtual IP[^0-9]*([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)`)
+
+func getVirtualIP() string {
+	out, err := cliCmd("node").Output()
+	if err != nil {
+		return ""
+	}
+	m := vipRe.FindStringSubmatch(string(out))
+	if len(m) < 2 {
+		return ""
+	}
+	return m[1]
+}
+
+// EnsureNetwork: 若 easytier 未运行，自动测速筛选节点并组网，返回本机虚拟 IP。
+// 优先使用 easytier_ffi.dll 进程内组网（无需外部 exe），否则拉起 easytier-core 子进程。
+// 日志通过 logf 回调输出（可为 nil，等效打印到 stdout）。
+func EnsureNetwork(name, secret string, customNodes []string, top int, staticVIP string, logf func(string)) (string, error) {
+	say := func(format string, a ...any) {
+		msg := fmt.Sprintf(format, a...)
+		if logf != nil {
+			logf(msg)
+		} else {
+			fmt.Println(msg)
+		}
+	}
+
+	if easytierRunning() {
+		vip := getVirtualIP()
+		say("[网络] 检测到连接服务已在运行，本机地址: %s", orDash(vip))
+		return vip, nil
+	}
+
+	// 合并候选节点（自定义优先、去重）
+	seen := map[string]bool{}
+	var uniq []string
+	for _, c := range append(append([]string{}, customNodes...), BuiltinNodes...) {
+		if !seen[c] {
+			seen[c] = true
+			uniq = append(uniq, c)
+		}
+	}
+
+	say("[网络] 正在连接服务器（自动测速选取最优线路）...")
+	ranked := probeNodes(uniq)
+	var best []string
+	for _, r := range ranked {
+		if r.Ms >= 0 {
+			best = append(best, fmt.Sprintf("%.0fms", r.Ms))
+		}
+	}
+	if len(best) > 0 && logf == nil {
+		// CLI 模式保留明细输出，便于排查
+		for _, r := range ranked {
+			if r.Ms < 0 {
+				say("  %-45s 不通", r.Addr)
+			} else {
+				say("  %-45s %.0f ms", r.Addr, r.Ms)
+			}
+		}
+	}
+
+	var picked []string
+	for _, r := range ranked {
+		if r.Ms >= 0 {
+			picked = append(picked, r.Addr)
+			if len(picked) >= top {
+				break
+			}
+		}
+	}
+	if len(picked) == 0 {
+		return "", fmt.Errorf("所有服务器均不可达，请检查本机网络后重试")
+	}
+	say("[网络] 已选用 %d 条线路（延迟: %s）", len(picked), strings.Join(best[:minInt(len(best), 3)], ", "))
+
+	// 方式一：easytier_ffi.dll 进程内组网（优先）
+	if err := loadFfi(); err == nil {
+		vip, err := startViaDLL(name, secret, picked, staticVIP)
+		if err == nil {
+			say("[网络] 连接成功，本机地址: %s", vip)
+			return vip, nil
+		}
+		say("[网络] 内置连接方式失败，改用备用方式: %v", err)
+	}
+
+	// 方式二：拉起 etfnet-core 子进程
+	if _, err := exec.LookPath(easytierCoreBin()); err != nil {
+		return "", fmt.Errorf("内置组网失败（%v），且未找到备用核心组件，请确认程序文件完整", err)
+	}
+
+	args := []string{"-d", "--network-name", name, "--network-secret", secret}
+	for _, p := range picked {
+		args = append(args, "-p", p)
+	}
+	cmd := exec.Command(easytierCoreBin(), args...)
+	cmd.SysProcAttr = hideWindowAttr()
+	logfFile, err := os.Create("etf.log")
+	if err == nil {
+		cmd.Stdout, cmd.Stderr = logfFile, logfFile
+		defer logfFile.Close()
+	}
+	if err := cmd.Start(); err != nil {
+		return "", fmt.Errorf("启动连接服务失败: %v", err)
+	}
+	say("[网络] 连接服务已启动（pid %d）", cmd.Process.Pid)
+
+	say("[网络] 等待网络就绪...")
+	for i := 0; i < 30; i++ {
+		if vip := getVirtualIP(); vip != "" {
+			say("[网络] 连接成功，本机地址: %s", vip)
+			return vip, nil
+		}
+		time.Sleep(2 * time.Second)
+	}
+	return "", fmt.Errorf("连接超时，请查看 etf.log（常见原因：需管理员权限 / 账号冲突 / 防火墙拦截）")
+}
+
+// buildInstanceToml: 生成进程内组网用的 TOML 配置
+func buildInstanceToml(name, secret string, peers []string, vip string) string {
+	host, _ := os.Hostname()
+	uid := fmt.Sprintf("%d-%04x", os.Getpid(), time.Now().UnixNano()&0xffff)
+	instName := "etf-" + uid
+	currentInstName = instName
+	var toml strings.Builder
+	fmt.Fprintf(&toml, "instance_name = %q\n", instName)
+	fmt.Fprintf(&toml, "hostname = %q\n", host+"-etf"+uid) // 唯一化，避免同机多实例 DHCP 身份冲突
+	if vip != "" {
+		if !strings.Contains(vip, "/") {
+			vip += "/24" // 未带掩码时默认 /24
+		}
+		toml.WriteString("dhcp = false\n")
+		fmt.Fprintf(&toml, "ipv4 = %q\n", vip)
+	} else {
+		toml.WriteString("dhcp = true\n")
+	}
+	toml.WriteString("listeners = []\n") // 避免与机器上其他实例端口冲突
+	// 每个实例独立 TUN 网卡名，避免与同机其他 EasyTier 实例（官方 easytier-gui 等）的 et_1 冲突
+	fmt.Fprintf(&toml, "\n[flags]\ndev_name = %q\n", "etf"+fmt.Sprintf("%x", os.Getpid()%0xffffff))
+	fmt.Fprintf(&toml, "\n[network_identity]\nnetwork_name = %q\nnetwork_secret = %q\n", name, secret)
+	for _, p := range peers {
+		fmt.Fprintf(&toml, "\n[[peer]]\nuri = %q\n", p)
+	}
+	return toml.String()
+}
+
+// currentInstName: 当前进程内实例名（供 stopViaDLL 使用）
+var currentInstName string
+
+// minInt: 取较小值
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+// orDash: 空值占位
+func orDash(s string) string {
+	if s == "" {
+		return "（未知）"
+	}
+	return s
+}
+
+// SplitNodeList: 解析节点列表参数 "host:port,host2:port"
+func SplitNodeList(s string) []string {
+	var out []string
+	for _, part := range strings.Split(s, ",") {
+		p := strings.TrimSpace(part)
+		if p == "" {
+			continue
+		}
+		if !strings.Contains(p, "://") {
+			if _, _, err := parseNodeAddr(p); err == nil {
+				p = "tcp://" + p
+			}
+		}
+		out = append(out, p)
+	}
+	return out
+}

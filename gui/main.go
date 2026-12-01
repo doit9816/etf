@@ -1,0 +1,1015 @@
+//go:build windows
+
+// etf-gui - etf 图形界面版：填文件接收码，连接后自动发现网络里的
+// 可发送节点（运行 etf receive 的对端），下拉选择，文件拖进窗口即发送。
+// 组网逻辑复用 core（etfnet.dll 进程内组网优先，外部核心兜底），
+// 同时自动开启接收监听，本机也能接收对方发来的文件。
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/lxn/walk"
+	. "github.com/lxn/walk/declarative"
+	"golang.org/x/sys/windows/registry"
+
+	"etf/core"
+)
+
+const defaultPort = "9321"
+
+// 窗口标题：单实例检测靠它找回已运行的窗口，改动时保持一致
+const windowTitle = "etf 快传 - 文件互传工具"
+
+// appTitle: 允许环境变量覆盖窗口标题（测试多实例用）
+func appTitle() string {
+	if t := os.Getenv("ETF_GUI_TITLE"); t != "" {
+		return t
+	}
+	return windowTitle
+}
+
+// 固定秘钥统一放 core.DefaultSecret，各端共用
+
+type guiConfig struct {
+	Name        string `json:"name"`
+	Secret      string `json:"secret"`
+	Target      string `json:"target"`
+	SaveDir     string `json:"save_dir,omitempty"`
+	ShareDir    string `json:"share_dir,omitempty"`
+	SharePort   string `json:"share_port,omitempty"`
+	ShareRO     bool   `json:"share_ro,omitempty"`
+	MountTarget string `json:"mount_target,omitempty"`
+	MountDrive  string `json:"mount_drive,omitempty"`
+	ExitOnClose bool   `json:"exit_on_close,omitempty"` // true=点关闭直接退出；false(默认)=缩到托盘
+	ShareOn     bool   `json:"share_on,omitempty"`      // 共享开关状态：重启后自动恢复共享
+	HotShot     string `json:"hot_shot,omitempty"`      // 截屏快捷键（默认 F4）
+	HotShotCopy string `json:"hot_shot_copy,omitempty"` // 截屏并复制（默认 Ctrl+F1）
+	HotPin      string `json:"hot_pin,omitempty"`       // 贴图（默认 F3）
+	HotPinsHide string `json:"hot_pins_hide,omitempty"` // 显示/隐藏贴图（默认 Shift+F3）
+	HotDisabled bool   `json:"hot_disabled,omitempty"`  // 禁用全部热键
+	ShotDir     string `json:"shot_dir,omitempty"`      // 截图保存目录
+}
+
+func cfgPath() string {
+	exe, err := os.Executable()
+	if err != nil {
+		return "etf-gui.json"
+	}
+	return filepath.Join(filepath.Dir(exe), "etf-gui.json")
+}
+
+func loadCfg() guiConfig {
+	var c guiConfig
+	if b, err := os.ReadFile(cfgPath()); err == nil {
+		// 兼容记事本等编辑器写入的 UTF-8 BOM，否则配置会被静默忽略
+		b = bytes.TrimPrefix(b, []byte{0xEF, 0xBB, 0xBF})
+		json.Unmarshal(b, &c)
+	}
+	if c.Secret == "" {
+		c.Secret = core.DefaultSecret // 未配置时用内置固定秘钥，用户只需填接收码
+	}
+	return c
+}
+
+func saveCfg(c guiConfig) {
+	if b, err := json.MarshalIndent(c, "", "  "); err == nil {
+		os.WriteFile(cfgPath(), b, 0o644)
+	}
+}
+
+type etfGUI struct {
+	mw           *walk.MainWindow
+	tabs         *walk.TabWidget
+	nameLE       *walk.LineEdit
+	saveLE       *walk.LineEdit
+	peerCB       *walk.ComboBox
+	logTE        *walk.TextEdit
+	bar          *walk.ProgressBar
+	statusLB     *walk.Label
+	shareLE      *walk.LineEdit
+	sharePortLE  *walk.LineEdit
+	shareROCB    *walk.CheckBox
+	shareBtn     *walk.PushButton
+	mountCB      *walk.ComboBox
+	mountDriveLE *walk.LineEdit
+	shareSrv     *core.ShareServer
+
+	// 截屏贴图
+	sm           *shotMgr
+	shotDirLE    *walk.LineEdit
+	shotTable    *walk.TableView
+	shotModel    *shotModel
+	hotLabels    map[int]*walk.Label
+	hotPtrs      map[int]**walk.Label // Create 期间接控件，之后回填 hotLabels
+	hotDisableCB *walk.CheckBox
+
+	// 托盘
+	ni            *walk.NotifyIcon
+	trayIcon      walk.Image
+	trayStatus    *walk.Action
+	exitOnClose   bool
+	shareOn       bool
+	exiting       bool
+	trayHintShown bool
+
+	mu       sync.Mutex
+	busy     bool
+	peers    []core.PeerInfo
+	receiver *core.ReceiveListener
+	localVIP string
+}
+
+func (g *etfGUI) logf(format string, a ...any) {
+	msg := fmt.Sprintf(format, a...)
+	writeLog(msg)
+	now := time.Now().Format("15:04:05")
+	g.mw.Synchronize(func() {
+		g.logTE.AppendText(fmt.Sprintf("[%s] %s\r\n", now, msg))
+	})
+}
+
+func (g *etfGUI) setStatus(s string) {
+	g.mw.Synchronize(func() {
+		g.statusLB.SetText(s)
+		// 托盘菜单/悬浮提示同步状态，缩到托盘后也能看出在干什么
+		if g.trayStatus != nil {
+			_ = g.trayStatus.SetText("状态: " + truncateRunes(s, 50))
+		}
+		if g.ni != nil {
+			_ = g.ni.SetToolTip(truncateRunes("etf 快传 · "+s, 100))
+		}
+	})
+}
+
+// dlDirOf: 默认接收目录（exe 同目录下 etf-downloads）
+func dlDirOf() string {
+	exe, err := os.Executable()
+	if err != nil {
+		return "./etf-downloads"
+	}
+	return filepath.Join(filepath.Dir(exe), "etf-downloads")
+}
+
+// recvDir: 当前接收目录 = 用户选择的目录，未设置则用默认目录
+func (g *etfGUI) recvDir() string {
+	if g.saveLE != nil {
+		if d := strings.TrimSpace(g.saveLE.Text()); d != "" {
+			return d
+		}
+	}
+	return dlDirOf()
+}
+
+func main() {
+	// 已有实例在跑（可能缩在托盘里）就唤出它的窗口，不再起第二份
+	if !acquireSingleInstance() {
+		return
+	}
+
+	g := &etfGUI{}
+	cfg := loadCfg()
+	g.exitOnClose = cfg.ExitOnClose
+	g.shareOn = cfg.ShareOn
+	// 文件日志：按天滚动，保留 7 天
+	openLogFile()
+	writeLog("===== etf 快传启动 =====")
+	os.MkdirAll(dlDirOf(), 0o755)
+	if cfg.SaveDir != "" {
+		os.MkdirAll(cfg.SaveDir, 0o755)
+	}
+
+	g.sm = newShotMgr(cfg)
+
+	mw := MainWindow{
+		AssignTo: &g.mw,
+		Title:    appTitle(),
+		MinSize:  Size{Width: 540, Height: 550},
+		Size:     Size{Width: 580, Height: 640},
+		Layout:   VBox{Margins: Margins{Left: 14, Top: 10, Right: 14, Bottom: 10}, Spacing: 6},
+		Children: []Widget{
+			// 全局：文件接收码（两个功能共用）+ 一键连接
+			Composite{
+				Layout: Grid{Columns: 2, Spacing: 8, Margins: Margins{Left: 0, Right: 0}},
+				Children: []Widget{
+					Label{Text: "文件接收码:"},
+					Composite{
+						Layout: HBox{Margins: Margins{}, Spacing: 6},
+						Children: []Widget{
+							LineEdit{AssignTo: &g.nameLE, CueBanner: "与对方约定一致的接收码", Text: cfg.Name},
+							PushButton{Text: "连接", MinSize: Size{Width: 76}, MaxSize: Size{Width: 76}, OnClicked: g.onConnectOnly},
+						},
+					},
+				},
+			},
+			// 两个功能分 Tab 页
+			TabWidget{
+				AssignTo: &g.tabs,
+				Pages: []TabPage{
+					{
+						Title: "文件互传",
+						Content: Composite{
+							Layout: VBox{Margins: Margins{Left: 8, Top: 10, Right: 8, Bottom: 8}, Spacing: 10},
+							Children: []Widget{
+								Composite{
+									Layout: Grid{Columns: 2, Spacing: 8, Margins: Margins{Left: 0, Right: 0}},
+									Children: []Widget{
+										Label{Text: "接收目录:"},
+										Composite{
+											Layout: HBox{Margins: Margins{}, Spacing: 6},
+											Children: []Widget{
+												LineEdit{AssignTo: &g.saveLE, CueBanner: "默认: 程序目录\\etf-downloads", Text: cfg.SaveDir},
+												PushButton{Text: "浏览…", OnClicked: g.onBrowseDir},
+											},
+										},
+										Label{Text: "发送给:"},
+										Composite{
+											Layout: HBox{Margins: Margins{}, Spacing: 6},
+											Children: []Widget{
+												ComboBox{AssignTo: &g.peerCB},
+												PushButton{Text: "刷新设备", OnClicked: g.onRefresh},
+											},
+										},
+									},
+								},
+								GroupBox{
+									Title:   "发送文件",
+									Layout:  VBox{Margins: Margins{Left: 10, Top: 10, Right: 10, Bottom: 10}, Spacing: 10},
+									MinSize: Size{Height: 200}, // 兜底高度；内部带弹簧，窗口拉高时它会吃掉全部剩余空间
+									Children: []Widget{
+										VSpacer{},
+										Label{
+											Text:      "⇩  把文件拖进本窗口任意位置，松手即发送 ⇩",
+											Font:      Font{PointSize: 13, Bold: true},
+											Alignment: AlignHCenterVCenter,
+										},
+										Label{
+											Text:      "（也可点击下方按钮选择文件）",
+											Alignment: AlignHCenterVCenter,
+										},
+										VSpacer{},
+										Composite{
+											Layout: HBox{Margins: Margins{}, Spacing: 8},
+											Children: []Widget{
+												PushButton{Text: "选择文件发送…", OnClicked: g.onBrowse},
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+					{
+						Title: "磁盘共享",
+						Content: Composite{
+							Layout: VBox{Margins: Margins{Left: 8, Top: 10, Right: 8, Bottom: 8}, Spacing: 10},
+							Children: []Widget{
+								Composite{
+									Layout: Grid{Columns: 2, Spacing: 8, Margins: Margins{Left: 0, Right: 0}},
+									Children: []Widget{
+										Label{Text: "共享目录:"},
+										Composite{
+											Layout: HBox{Margins: Margins{}, Spacing: 6},
+											Children: []Widget{
+												LineEdit{AssignTo: &g.shareLE, CueBanner: "默认: 接收目录", Text: cfg.ShareDir},
+												PushButton{Text: "浏览…", OnClicked: g.onBrowseShareDir},
+											},
+										},
+										Label{Text: "设置:"},
+										Composite{
+											Layout: HBox{Margins: Margins{}, Spacing: 6},
+											Children: []Widget{
+												Label{Text: "端口"},
+												LineEdit{AssignTo: &g.sharePortLE, Text: cfg.SharePort, CueBanner: "9323", MinSize: Size{Width: 56}, MaxSize: Size{Width: 56}},
+												CheckBox{AssignTo: &g.shareROCB, Text: "只读（禁止远端写入）", Checked: cfg.ShareRO},
+											},
+										},
+									},
+								},
+								PushButton{AssignTo: &g.shareBtn, Text: "开始共享（把本机目录发布给远端）", OnClicked: g.onShareToggle},
+								Label{Text: "— 或挂载对方共享的目录为本机磁盘 —"},
+								Composite{
+									Layout: Grid{Columns: 2, Spacing: 8, Margins: Margins{Left: 0, Right: 0}},
+									Children: []Widget{
+										Label{Text: "挂载设备:"},
+										Composite{
+											Layout: HBox{Margins: Margins{}, Spacing: 6},
+											Children: []Widget{
+												ComboBox{AssignTo: &g.mountCB},
+												PushButton{Text: "刷新设备", OnClicked: g.onRefresh},
+											},
+										},
+										Label{Text: "盘符:"},
+										Composite{
+											Layout: HBox{Margins: Margins{}, Spacing: 6},
+											Children: []Widget{
+												LineEdit{AssignTo: &g.mountDriveLE, CueBanner: "Z", Text: cfg.MountDrive, MinSize: Size{Width: 40}, MaxSize: Size{Width: 40}},
+												PushButton{Text: "挂载", OnClicked: g.onMount},
+												PushButton{Text: "卸载", OnClicked: g.onUnmount},
+											},
+										},
+									},
+								},
+								VSpacer{},
+							},
+						},
+					},
+					g.buildShotTab(cfg),
+				},
+			},
+			Label{AssignTo: &g.statusLB, Text: "就绪。填好文件接收码 → 点「连接」→ 拖文件即发。"},
+			ProgressBar{AssignTo: &g.bar, MinValue: 0, MaxValue: 100, MinSize: Size{Height: 12}},
+			GroupBox{
+				Title:  "日志",
+				Layout: VBox{},
+				Children: []Widget{
+					TextEdit{AssignTo: &g.logTE, ReadOnly: true, VScroll: true, MinSize: Size{Height: 130}},
+				},
+			},
+		},
+	}
+	if err := mw.Create(); err != nil {
+		walk.MsgBox(nil, "错误", "窗口创建失败: "+err.Error(), walk.MsgBoxIconError)
+		os.Exit(1)
+	}
+
+	// 自测/直达：ETF_GUI_TAB=1 磁盘共享页 / 2 截屏贴图页
+	// 延迟到消息循环启动后再切换（创建后立即设置偶发被 walk 重置）
+	if t := os.Getenv("ETF_GUI_TAB"); (t == "1" || t == "2") && g.tabs != nil {
+		idx := 1
+		if t == "2" {
+			idx = 2
+		}
+		go func() {
+			time.Sleep(300 * time.Millisecond)
+			g.mw.Synchronize(func() { g.tabs.SetCurrentIndex(idx) })
+		}()
+	}
+
+	// 整个窗口作为拖放区域
+	g.mw.DropFiles().Attach(func(files []string) { g.send(files) })
+
+	// 截屏贴图：热键线程启动 + 注册全局快捷键
+	g.sm.start(g)
+	g.sm.applyAllAsync()
+
+	// 系统托盘：关闭按钮默认缩到托盘，后台继续接收
+	g.initTray()
+
+	g.logf("提示: 建议以管理员身份运行。接收的文件保存在: %s", g.recvDir())
+	g.logf("提示: 点右上角关闭窗口会缩到系统托盘，仍在后台接收文件；右键托盘图标可退出。")
+	if cfg.Target != "" {
+		g.peerCB.SetText(cfg.Target)
+	}
+	if cfg.MountTarget != "" {
+		g.mountCB.SetText(cfg.MountTarget)
+	}
+
+	// 启动自动连接：接收码已配置时，打开窗口即自动组网并搜索设备
+	if cfg.Name != "" {
+		go func() {
+			if err := g.ensureNet(cfg.Name, core.DefaultSecret); err != nil {
+				g.setStatus("自动连接失败: " + err.Error())
+				g.logf("[网络] 自动连接失败: %v", err)
+				return
+			}
+			g.refreshPeers()
+			// 上次开着共享：自动恢复，避免重启后挂载盘悄悄失效
+			if cfg.ShareOn && cfg.ShareDir != "" {
+				g.logf("[共享] 检测到共享开关开启，自动恢复…")
+				g.mw.Synchronize(func() { g.onShareToggle() })
+			} else {
+				g.logf("[共享] 未自动恢复 share_on=%v share_dir=%q", cfg.ShareOn, cfg.ShareDir)
+			}
+		}()
+	}
+
+	g.mw.Run()
+
+	// 退出前收掉托盘图标（窗口已 Disposed 时 Dispose 是空操作）
+	if g.ni != nil {
+		_ = g.ni.Dispose()
+		g.ni = nil
+	}
+	// 停止截屏贴图线程（注销热键、销毁贴图）
+	if g.sm != nil {
+		g.sm.stop()
+	}
+}
+
+// validate: 读取并校验配置，保存供下次使用
+func (g *etfGUI) validate() (name, secret, target string, ok bool) {
+	name = g.nameLE.Text()
+	secret = core.DefaultSecret // 界面不再暴露秘钥，固定内置值
+	target = g.peerCB.Text()
+	if name == "" {
+		g.mw.Synchronize(func() { g.statusLB.SetText("请先填写文件接收码") })
+		return
+	}
+	if target == "" {
+		g.mw.Synchronize(func() { g.statusLB.SetText("请先连接网络并选择要发送给的设备") })
+		return
+	}
+	target = core.NormalizeTo(target)
+	saveCfg(g.currentCfg())
+	return name, secret, target, true
+}
+
+// ensureNet: 确保已组网（只组一次），并顺带开启接收监听
+func (g *etfGUI) ensureNet(name, secret string) error {
+	g.mu.Lock()
+	already := g.receiver != nil
+	g.mu.Unlock()
+	if already {
+		return nil
+	}
+	vip, err := core.EnsureNetwork(name, secret, nil, 3, "", func(s string) { g.logf("%s", s) })
+	if err != nil {
+		return err
+	}
+	g.mu.Lock()
+	g.localVIP = vip
+	g.mu.Unlock()
+
+	rl, err := core.StartReceiver(defaultPort, g.recvDir(), func(msg string) {
+		g.logf("%s", msg)
+		// 单个文件落盘完成（"[接收] 名字（大小）← 路径"）：缩在托盘时弹气泡提示
+		if strings.HasPrefix(msg, "[接收] ") && strings.Contains(msg, "←") {
+			g.notify("收到文件", msg)
+		}
+	})
+	if err != nil {
+		g.logf("[接收] 监听 %s 端口失败（不影响发送）: %v", defaultPort, err)
+	}
+	g.mu.Lock()
+	g.receiver = rl
+	g.mu.Unlock()
+	g.logf("[网络] 已连接，本机地址: %s（接收目录: %s）", vip, g.recvDir())
+	return nil
+}
+
+// refreshPeers: 自动发现网段内的可发送节点，填入下拉框
+func (g *etfGUI) refreshPeers() {
+	g.mu.Lock()
+	vip := g.localVIP
+	g.mu.Unlock()
+	if vip == "" {
+		g.setStatus("尚未连接网络")
+		return
+	}
+	g.setStatus("正在搜索网络中的设备…")
+	peers := core.DiscoverPeers(vip+"/24", vip, defaultPort, func(s string) { g.logf("%s", s) })
+
+	g.mu.Lock()
+	g.peers = peers
+	g.mu.Unlock()
+
+	// 下拉框填充：主机名优先展示，附加 IP
+	var items []string
+	for _, p := range peers {
+		if p.Host != "" {
+			items = append(items, fmt.Sprintf("%s (%s)", p.Host, p.IP))
+		} else {
+			items = append(items, p.IP)
+		}
+	}
+	g.mw.Synchronize(func() {
+		g.peerCB.SetModel(items)
+		g.mountCB.SetModel(items)
+	})
+
+	if len(peers) == 0 {
+		g.mw.Synchronize(func() {
+			clearCombo(g.peerCB)
+			clearCombo(g.mountCB)
+		})
+		g.setStatus("未发现设备：确认对方已连接网络（点「连接」）")
+		g.logf("[发现] 未发现设备。对方需连接同一接收码的网络")
+	} else if len(peers) == 1 {
+		// 只有一台设备：直接选中，不用手动挑
+		sel := items[0]
+		g.mw.Synchronize(func() {
+			selectCombo(g.peerCB, 0, sel)
+			selectCombo(g.mountCB, 0, sel)
+		})
+		g.setStatus("已发现 1 台设备，默认选中，可直接发送或挂载")
+		g.logf("[发现] 已发现 1 台设备，自动选中: %s", sel)
+	} else {
+		// 多台设备：清空，避免误发给别人
+		g.mw.Synchronize(func() {
+			clearCombo(g.peerCB)
+			clearCombo(g.mountCB)
+		})
+		g.setStatus(fmt.Sprintf("发现 %d 台设备，请在「发送给 / 挂载设备」里选择目标", len(peers)))
+		g.logf("[发现] 发现 %d 台设备，请手动选择目标", len(peers))
+	}
+}
+
+// selectCombo: 选中下拉框第 idx 项（可编辑 ComboBox 需要同时设索引和文本）
+func selectCombo(cb *walk.ComboBox, idx int, text string) {
+	if cb == nil {
+		return
+	}
+	cb.SetCurrentIndex(idx)
+	cb.SetText(text)
+}
+
+// clearCombo: 清空下拉框选择
+func clearCombo(cb *walk.ComboBox) {
+	if cb == nil {
+		return
+	}
+	cb.SetCurrentIndex(-1)
+	cb.SetText("")
+}
+
+func displayOf(p core.PeerInfo) string {
+	if p.Host != "" {
+		return fmt.Sprintf("%s (%s)", p.Host, p.IP)
+	}
+	return p.IP
+}
+
+// peerAddr: 从下拉框选中的显示文本解析出 IP:端口
+func (g *etfGUI) peerAddr(sel string) string {
+	for _, p := range g.peers {
+		if displayOf(p) == sel {
+			return core.NormalizeTo(p.IP + ":" + p.Port)
+		}
+	}
+	// 手动输入：可能直接是 IP 或 IP:端口
+	if sel != "" {
+		return core.NormalizeTo(sel)
+	}
+	return ""
+}
+
+// peerIP: 从下拉框选中项解析出设备虚拟 IP（挂载时端口另配）
+func (g *etfGUI) peerIP(sel string) string {
+	// 优先从显示文本解析：「主机名 (10.x.x.x)」或纯 IP，不依赖下拉内部状态
+	if sel != "" {
+		if m := ipInTextRe.FindStringSubmatch(sel); m != nil {
+			return m[1]
+		}
+		if h, _, err := net.SplitHostPort(sel); err == nil {
+			return h
+		}
+		return strings.TrimSpace(sel)
+	}
+	// 下拉没有选中文本时兜底：只有一台设备就默认它
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if len(g.peers) == 1 {
+		return g.peers[0].IP
+	}
+	return ""
+}
+
+var ipInTextRe = regexp.MustCompile(`\((\d{1,3}(?:\.\d{1,3}){3})\)`)
+
+// send: 组网（若未连）+ 发送文件
+func (g *etfGUI) send(paths []string) {
+	g.mu.Lock()
+	if g.busy {
+		g.mu.Unlock()
+		g.logf("正在传输中，请等待当前任务完成")
+		return
+	}
+	g.busy = true
+	g.mu.Unlock()
+
+	g.mw.Synchronize(func() {
+		g.statusLB.SetText("正在连接网络…")
+		g.bar.SetValue(0)
+	})
+
+	go func() {
+		defer func() {
+			g.mu.Lock()
+			g.busy = false
+			g.mu.Unlock()
+		}()
+
+		name, secret, ok := g.validateSoft()
+		if !ok {
+			return
+		}
+		if err := g.ensureNet(name, secret); err != nil {
+			g.setStatus("连接失败: " + err.Error())
+			g.logf("[网络] 连接失败: %v", err)
+			return
+		}
+
+		// 还没发现过设备就先搜一轮
+		g.mu.Lock()
+		havePeers := len(g.peers) > 0
+		g.mu.Unlock()
+		if !havePeers {
+			g.refreshPeers()
+		}
+
+		// 解析目标：下拉选择优先；只有一个节点时自动选中
+		sel := g.peerCB.Text()
+		g.mu.Lock()
+		peers := g.peers
+		g.mu.Unlock()
+		if sel == "" && len(peers) == 1 {
+			g.mw.Synchronize(func() { g.peerCB.SetText(displayOf(peers[0])) })
+			sel = displayOf(peers[0])
+		}
+		target := g.peerAddr(sel)
+		if target == "" {
+			g.setStatus("请选择要发送给的设备（或点击刷新设备）")
+			g.logf("[发送] 未选择目标设备，已取消")
+			return
+		}
+		saveCfg(g.currentCfg())
+
+		g.setStatus("发送中…")
+		start := time.Now()
+		err := core.SendFiles(target, paths, func(p core.SendProgress) {
+			switch {
+			case p.FileSize == -1:
+				g.logf("跳过(不存在): %s", p.File)
+			case p.FileSize == -2:
+				g.logf("跳过(暂不支持目录): %s", p.File)
+			case p.DoneFile:
+				g.logf("✔ 完成: %s（%s）", p.File, core.Human(p.FileSize))
+			default:
+				pct := int(p.Done * 100 / max64(p.FileSize, 1))
+				g.mw.Synchronize(func() {
+					g.bar.SetValue(int(pct))
+					g.statusLB.SetText(fmt.Sprintf("发送中 (%d/%d): %s  %d%%",
+						p.FileIdx+1, p.FileCount, p.File, pct))
+				})
+			}
+		})
+		if err != nil {
+			g.setStatus("发送失败: " + err.Error())
+			g.logf("✘ 发送失败: %v", err)
+			return
+		}
+		g.mw.Synchronize(func() { g.bar.SetValue(100) })
+		g.setStatus(fmt.Sprintf("完成 ✔ 共 %d 个文件，耗时 %.1f 秒", len(paths), time.Since(start).Seconds()))
+		g.logf("[发送] 全部完成 → %s（%.1f 秒）", target, time.Since(start).Seconds())
+	}()
+}
+
+func max64(a, b int64) int64 {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+// validateSoft: 只校验接收码（不校验目标节点）
+func (g *etfGUI) validateSoft() (name, secret string, ok bool) {
+	name = g.nameLE.Text()
+	if name == "" {
+		g.mw.Synchronize(func() { g.statusLB.SetText("请先填写文件接收码") })
+		return "", "", false
+	}
+	return name, core.DefaultSecret, true
+}
+
+func (g *etfGUI) onBrowse() {
+	if _, _, ok := g.validateSoft(); !ok {
+		return
+	}
+	dlg := walk.FileDialog{
+		Title:  "选择要发送的文件（可多选）",
+		Filter: "所有文件 (*.*)|*.*",
+	}
+	if accepted, err := dlg.ShowOpenMultiple(g.mw); err != nil || !accepted || len(dlg.FilePaths) == 0 {
+		return
+	}
+	g.send(dlg.FilePaths)
+}
+
+// onBrowseDir: 选择接收文件保存目录（对话框选目录，立即持久化）
+func (g *etfGUI) onBrowseDir() {
+	dlg := walk.FileDialog{
+		Title: "选择接收文件保存目录",
+	}
+	if accepted, err := dlg.ShowBrowseFolder(g.mw); err != nil || !accepted || dlg.FilePath == "" {
+		return
+	}
+	dir := dlg.FilePath
+	g.saveLE.SetText(dir)
+	saveCfg(g.currentCfg())
+	g.logf("[接收] 保存目录已设置: %s（若已连接网络，下次连接后生效）", dir)
+}
+
+// onConnectOnly: 连接网络 + 自动发现节点
+func (g *etfGUI) onConnectOnly() {
+	name, secret, ok := g.validateSoft()
+	if !ok {
+		return
+	}
+	g.mu.Lock()
+	if g.busy {
+		g.mu.Unlock()
+		return
+	}
+	g.busy = true
+	g.mu.Unlock()
+	g.mw.Synchronize(func() { g.statusLB.SetText("正在连接网络…") })
+	go func() {
+		defer func() {
+			g.mu.Lock()
+			g.busy = false
+			g.mu.Unlock()
+		}()
+		if err := g.ensureNet(name, secret); err != nil {
+			g.setStatus("连接失败: " + err.Error())
+			return
+		}
+		g.refreshPeers()
+	}()
+}
+
+// onRefresh: 刷新设备列表
+func (g *etfGUI) onRefresh() {
+	g.mu.Lock()
+	busy, vip := g.busy, g.localVIP
+	g.mu.Unlock()
+	if busy {
+		return
+	}
+	if vip == "" {
+		// 未连接则先连接再扫
+		name, secret, ok := g.validateSoft()
+		if !ok {
+			return
+		}
+		g.mu.Lock()
+		g.busy = true
+		g.mu.Unlock()
+		go func() {
+			defer func() {
+				g.mu.Lock()
+				g.busy = false
+				g.mu.Unlock()
+			}()
+			if err := g.ensureNet(name, secret); err != nil {
+				g.setStatus("连接失败: " + err.Error())
+				return
+			}
+			g.refreshPeers()
+		}()
+		return
+	}
+	g.mu.Lock()
+	g.busy = true
+	g.mu.Unlock()
+	go func() {
+		defer func() {
+			g.mu.Lock()
+			g.busy = false
+			g.mu.Unlock()
+		}()
+		g.refreshPeers()
+	}()
+}
+
+/* ---------------- 磁盘共享 ---------------- */
+
+// shareDir: 共享目录 = 用户填写的目录，未填则用接收目录
+func (g *etfGUI) shareDir() string {
+	if d := strings.TrimSpace(g.shareLE.Text()); d != "" {
+		return d
+	}
+	return g.recvDir()
+}
+
+// sharePort: 共享端口（默认 9323）
+func (g *etfGUI) sharePort() string {
+	if p := strings.TrimSpace(g.sharePortLE.Text()); p != "" {
+		return p
+	}
+	return "9323"
+}
+
+// mountDrive: 挂载盘符（默认 Z）
+func (g *etfGUI) mountDrive() string {
+	if d := strings.TrimSpace(g.mountDriveLE.Text()); d != "" {
+		return d
+	}
+	return "Z"
+}
+
+// currentCfg: 汇总界面上所有配置项，避免各处只写局部字段而覆盖丢失其他项
+func (g *etfGUI) currentCfg() guiConfig {
+	c := guiConfig{Secret: core.DefaultSecret}
+	if g.nameLE != nil {
+		c.Name = g.nameLE.Text()
+	}
+	if g.saveLE != nil {
+		c.SaveDir = g.recvDir()
+	}
+	if g.peerCB != nil {
+		c.Target = g.peerCB.Text()
+	}
+	if g.shareLE != nil {
+		c.ShareDir = g.shareLE.Text()
+	}
+	if g.sharePortLE != nil {
+		c.SharePort = g.sharePort()
+	}
+	if g.shareROCB != nil {
+		c.ShareRO = g.shareROCB.Checked()
+	}
+	if g.mountCB != nil {
+		c.MountTarget = g.mountCB.Text()
+	}
+	if g.mountDriveLE != nil {
+		c.MountDrive = g.mountDrive()
+	}
+	c.ExitOnClose = g.exitOnClose
+	c.ShareOn = g.shareOn
+	if g.shotDirLE != nil {
+		if d := strings.TrimSpace(g.shotDirLE.Text()); d != "" {
+			c.ShotDir = d
+		}
+	}
+	if g.sm != nil {
+		c.HotShot = g.sm.hotkeys[hkShot]
+		c.HotShotCopy = g.sm.hotkeys[hkShotCopy]
+		c.HotPin = g.sm.hotkeys[hkPin]
+		c.HotPinsHide = g.sm.hotkeys[hkPinsHide]
+		c.HotDisabled = g.sm.hotDisabled
+	}
+	return c
+}
+
+// persistShareCfg: 保存共享相关配置
+func (g *etfGUI) persistShareCfg() {
+	saveCfg(g.currentCfg())
+}
+
+// onBrowseShareDir: 选择要共享的目录
+func (g *etfGUI) onBrowseShareDir() {
+	dlg := walk.FileDialog{Title: "选择要共享给远端的目录"}
+	if accepted, err := dlg.ShowBrowseFolder(g.mw); err != nil || !accepted || dlg.FilePath == "" {
+		return
+	}
+	g.shareLE.SetText(dlg.FilePath)
+	g.persistShareCfg()
+}
+
+// onShareToggle: 开始 / 停止共享
+func (g *etfGUI) onShareToggle() {
+	g.mu.Lock()
+	cur := g.shareSrv
+	g.mu.Unlock()
+	if cur != nil {
+		g.stopShare()
+		g.shareOn = false
+		saveCfg(g.currentCfg())
+		g.shareBtn.SetText("开始共享（把本机目录发布给远端）")
+		g.logf("[共享] 已停止")
+		return
+	}
+	name, secret, ok := g.validateSoft()
+	if !ok {
+		return
+	}
+	g.mu.Lock()
+	if g.busy {
+		g.mu.Unlock()
+		return
+	}
+	g.busy = true
+	g.mu.Unlock()
+	g.shareBtn.SetEnabled(false)
+	g.mw.Synchronize(func() { g.statusLB.SetText("正在连接网络…") })
+	go func() {
+		defer func() {
+			g.mu.Lock()
+			g.busy = false
+			g.mu.Unlock()
+			g.mw.Synchronize(func() { g.shareBtn.SetEnabled(true) })
+		}()
+		if err := g.ensureNet(name, secret); err != nil {
+			g.setStatus("连接失败: " + err.Error())
+			return
+		}
+		g.mu.Lock()
+		vip := g.localVIP
+		g.mu.Unlock()
+
+		dir, port, ro := g.shareDir(), g.sharePort(), g.shareROCB.Checked()
+		srv, err := core.StartShare(vip, port, dir, secret, ro, g.logf)
+		if err != nil {
+			g.logf("[共享] 失败: %v", err)
+			g.setStatus("共享失败: " + err.Error())
+			return
+		}
+		g.mu.Lock()
+		g.shareSrv = srv
+		g.mu.Unlock()
+		g.shareOn = true
+		saveCfg(g.currentCfg())
+		g.persistShareCfg()
+		g.mw.Synchronize(func() { g.shareBtn.SetText("停止共享") })
+		g.setStatus(fmt.Sprintf("共享中: %s ← %s", dir, srv.Addr))
+		g.logf("[共享] 对方挂载: Windows → net use %s: %s /user:etf；macOS → Finder ⌘K 输入 %s",
+			g.mountDrive(), srv.Addr, srv.Addr)
+	}()
+}
+
+// onMount: 把选中的远端设备共享挂载为本机磁盘（IP 由设备自动解析）
+func (g *etfGUI) onMount() {
+	name, secret, ok := g.validateSoft()
+	if !ok {
+		return
+	}
+	g.mu.Lock()
+	vip := g.localVIP
+	hasPeers := len(g.peers) > 0
+	if g.busy {
+		g.mu.Unlock()
+		return
+	}
+	g.busy = true
+	g.mu.Unlock()
+
+	go func() {
+		defer func() {
+			g.mu.Lock()
+			g.busy = false
+			g.mu.Unlock()
+		}()
+		if vip == "" {
+			g.setStatus("正在连接网络…")
+			if err := g.ensureNet(name, secret); err != nil {
+				g.setStatus("连接失败: " + err.Error())
+				return
+			}
+		}
+		if !hasPeers {
+			g.refreshPeers() // 顺带把两个下拉都填好并自动选中第一台
+		}
+		var sel string
+		g.mw.Synchronize(func() { sel = g.mountCB.Text() })
+		ip := g.peerIP(sel)
+		if ip == "" {
+			g.logf("[挂载] 未找到可挂载设备: sel=%q peers=%d", sel, len(g.peers))
+			g.setStatus("未找到可挂载的设备，请确认对方已开启「开始共享」")
+			return
+		}
+		addr := ip + ":" + g.sharePort()
+		g.setStatus("正在挂载 " + addr + "…")
+		res, err := core.MountRemote(addr, secret, g.mountDrive(), g.logf)
+		if err != nil {
+			g.logf("[挂载] ✘ %v", err)
+			g.setStatus("挂载失败: " + err.Error())
+			return
+		}
+		g.logf("[挂载] %s", res)
+		setDavNiceName(ip, g.sharePort(), g.logf)
+		g.setStatus(res)
+	}()
+}
+
+// setDavNiceName: 给 WebDAV 映射盘写 Explorer 显示名和图标。
+// WebClient 映射根路径时固定叫 DavWWWRoot、图标是通用网络盘；
+// 通过 MountPoints2 的 _LabelFromReg/_IconFromReg 改成「etf 快传」+ 程序图标。
+func setDavNiceName(ip, port string, logf func(string, ...any)) {
+	const base = `Software\Microsoft\Windows\CurrentVersion\Explorer\MountPoints2\`
+	key := base + `##` + ip + `@` + port + `#DavWWWRoot`
+	k, _, err := registry.CreateKey(registry.CURRENT_USER, key, registry.SET_VALUE)
+	if err != nil {
+		logf("[挂载] 设置盘符显示名失败: %v", err)
+		return
+	}
+	defer k.Close()
+	k.SetStringValue("_LabelFromReg", "etf 快传")
+	if exe, err := os.Executable(); err == nil {
+		k.SetStringValue("_IconFromReg", exe+",0")
+	}
+	logf("[挂载] 盘符显示名已设为「etf 快传」（若 Explorer 未立即刷新，重新打开此电脑即可）")
+}
+
+// onUnmount: 卸载挂载的磁盘
+func (g *etfGUI) onUnmount() {
+	go func() {
+		res, err := core.UnmountRemote(g.mountDrive(), g.logf)
+		if err != nil {
+			g.logf("[卸载] ✘ %v", err)
+			g.setStatus("卸载失败: " + err.Error())
+			return
+		}
+		g.logf("[卸载] %s", res)
+		g.setStatus(res)
+	}()
+}

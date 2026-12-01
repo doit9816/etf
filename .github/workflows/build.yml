@@ -38,7 +38,9 @@ jobs:
       - name: 静态检查
         shell: pwsh
         run: |
-          go vet ./core ./gui
+          # -unsafeptr=false：win32 syscall 里 unsafe.Pointer 的常规写法会被误报，
+          # 关掉这项避免假阳性，其余检查保留
+          go vet -unsafeptr=false ./core ./gui
           if ($LASTEXITCODE -ne 0) { throw "go vet 失败" }
 
       - name: 编译（CLI + GUI）
@@ -90,7 +92,9 @@ jobs:
   # ---------------------------------------------------------------- macOS
   darwin:
     name: darwin / ${{ matrix.arch }}
-    runs-on: macos-14
+    # 用 macos-latest（arm64 机），amd64 走 clang 交叉编译；不用固定 macos-14，
+    # 那个镜像会被 GitHub 退役，退役后 job 直接调度不到
+    runs-on: macos-latest
     strategy:
       fail-fast: false
       matrix:
@@ -225,9 +229,9 @@ jobs:
             unzip -q -o "$zipf" -d "$tmp"
             case "$arch" in amd64) alt=x86_64 ;; arm64) alt=aarch64 ;; esac
             sed -e "s/__OS__/$os/" -e "s/__ARCH__/$alt/" packaging/install-header.sh > "dist/etf-$target-install.sh"
-            # 打包主程序与内核
+            # 打包主程序与内核（有 GUI 才带上）
             files="etf etfnet-core etfnet-cli"
-            [ -f "$tmp/etf-gui" ] && files="$files etf-gui"
+            if [ -f "$tmp/etf-gui" ]; then files="$files etf-gui"; fi
             ( cd "$tmp" && tar -czf "$OLDPWD/payload.tgz" $files )
             cat payload.tgz >> "dist/etf-$target-install.sh"
             chmod 755 "dist/etf-$target-install.sh"

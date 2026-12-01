@@ -92,17 +92,24 @@ dpkg-deb --root-owner-group --build "$WORK" "$DEBOUT"
 ls -lh "$DEBOUT"
 echo "OK $DEBOUT"
 
-# rpm 由 alien 转换（CI 上 apt install alien）
-if command -v alien >/dev/null 2>&1; then
-  ( cd "$(dirname "$DEBOUT")" && fakeroot alien --to-rpm "$(basename "$DEBOUT")" >/dev/null 2>&1 ) || \
-  ( cd "$(dirname "$DEBOUT")" && alien --to-rpm "$(basename "$DEBOUT")" >/dev/null 2>&1 ) || true
-  for r in "$(dirname "$DEBOUT")"/etf-*.rpm; do
+# rpm 由 alien 转换（CI 上 apt install alien）；rpm 是加分项，
+# 任何失败都不应影响已生成的 .deb，所以整段包在子 shell 里容错。
+(
+  set -e
+  command -v alien >/dev/null 2>&1 || { echo "提示: 未安装 alien，跳过 .rpm"; exit 0; }
+  D=$(dirname "$DEBOUT")
+  BASE=$(basename "$PREFIX")
+  ( cd "$D" && fakeroot alien --to-rpm "$(basename "$DEBOUT")" >/dev/null 2>&1 ) || \
+  ( cd "$D" && alien --to-rpm "$(basename "$DEBOUT")" >/dev/null 2>&1 ) || { echo "提示: alien 转换失败，跳过 .rpm"; exit 0; }
+  found=0
+  for r in "$D"/etf-*.rpm; do
     [ -f "$r" ] || continue
-    final="$(dirname "$DEBOUT")/${PREFIX}-${VER}.${RPMARCH}.rpm"
+    found=1
+    final="$D/${BASE}-${VER}.${RPMARCH}.rpm"
     [ "$r" = "$final" ] || mv -f "$r" "$final"
     ls -lh "$final"
     echo "OK $final"
   done
-else
-  echo "提示: 未安装 alien，跳过 .rpm（Ubuntu/Debian 用 .deb 即可）"
-fi
+  [ "$found" = "1" ] || echo "提示: alien 未产出 rpm，跳过"
+) || echo "提示: rpm 生成环节出错，.deb 不受影响"
+

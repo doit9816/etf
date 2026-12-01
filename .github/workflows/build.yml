@@ -137,10 +137,21 @@ jobs:
           ( cd "$D" && zip -qr "../../etf-darwin-${{ matrix.arch }}.zip" . )
           ls -lh "dist/etf-darwin-${{ matrix.arch }}.zip"
 
+      - name: 生成 macOS 双击安装包（.pkg）
+        run: |
+          set -euo pipefail
+          VER="${GITHUB_REF_NAME#v}"
+          case "$GITHUB_REF_NAME" in v*) ;; *) VER="1.0.0" ;; esac
+          sh packaging/make-pkg.sh \
+            "dist/pkg/etf-darwin-${{ matrix.arch }}" \
+            "dist/etf-darwin-${{ matrix.arch }}.pkg" "$VER"
+
       - uses: actions/upload-artifact@v4
         with:
           name: darwin-${{ matrix.arch }}
-          path: dist/etf-darwin-${{ matrix.arch }}.zip
+          path: |
+            dist/etf-darwin-${{ matrix.arch }}.zip
+            dist/etf-darwin-${{ matrix.arch }}.pkg
           if-no-files-found: error
 
   # ---------------------------------------------------------------- Linux
@@ -198,10 +209,25 @@ jobs:
           ( cd "$D" && zip -qr "../../etf-linux-${{ matrix.arch }}.zip" . )
           ls -lh "dist/etf-linux-${{ matrix.arch }}.zip"
 
+      - name: 生成 Linux 双击安装包（.deb / .rpm）
+        run: |
+          set -euo pipefail
+          VER="${GITHUB_REF_NAME#v}"
+          case "$GITHUB_REF_NAME" in v*) ;; *) VER="1.0.0" ;; esac
+          # rpm 转换需要 alien + fakeroot + rpm；装不上就只出 .deb，不影响主流程
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq dpkg-dev alien fakeroot rpm >/dev/null || true
+          sh packaging/make-linux-pkg.sh \
+            "dist/pkg/etf-linux-${{ matrix.arch }}" \
+            "dist/etf-linux-${{ matrix.arch }}" "${{ matrix.arch }}" "$VER"
+
       - uses: actions/upload-artifact@v4
         with:
           name: linux-${{ matrix.arch }}
-          path: dist/etf-linux-${{ matrix.arch }}.zip
+          path: |
+            dist/etf-linux-${{ matrix.arch }}.zip
+            dist/etf-linux-${{ matrix.arch }}_*.deb
+            dist/etf-linux-${{ matrix.arch }}-*.rpm
           if-no-files-found: error
 
   # ---------------------------------------------------------------- macOS / Linux 一键安装脚本
@@ -269,16 +295,29 @@ jobs:
           body: |
             ## etf 快传 ${{ github.ref_name }}
 
-            | 平台 | 文件 | 说明 |
-            |---|---|---|
-            | Windows 10/11 x64 | `etf-windows-setup.exe` | 一键安装包（推荐） |
-            | Windows 10/11 x64 | `etf-windows-amd64.zip` | 免安装，解压即用 |
-            | macOS Apple Silicon | `etf-darwin-arm64.zip` | 含图形界面 |
-            | macOS Intel | `etf-darwin-amd64.zip` | 含图形界面 |
-            | Linux x64 | `etf-linux-amd64.zip` | 含图形界面 |
-            | Linux arm64 | `etf-linux-arm64.zip` | 含图形界面 |
+            **全部为双击安装包，下载后直接双击按提示安装即可，无需命令行。**
 
-            macOS / Linux 也可用一键安装脚本：
-            `sudo bash etf-<平台>-install.sh`（安装到 /usr/local/bin，自带卸载 `etf-uninstall`）
+            | 平台 | 双击安装包 | 说明 |
+            |---|---|---|
+            | Windows 10/11 x64 | `etf-windows-setup.exe` | 双击安装，装完自动启动 |
+            | macOS Apple Silicon | `etf-darwin-arm64.pkg` | 双击安装到 /usr/local/bin |
+            | macOS Intel | `etf-darwin-amd64.pkg` | 双击安装到 /usr/local/bin |
+            | Ubuntu/Debian x64 | `etf-linux-amd64_*.deb` | 双击用软件中心安装 |
+            | Ubuntu/Debian arm64 | `etf-linux-arm64_*.deb` | 双击用软件中心安装 |
+            | Fedora/RHEL x64 | `etf-linux-amd64-*.rpm` | 双击安装 |
+            | Fedora/RHEL arm64 | `etf-linux-arm64-*.rpm` | 双击安装 |
+
+            <details><summary>免安装 zip（解压即用）与命令行安装脚本</summary>
+
+            | 平台 | 文件 |
+            |---|---|
+            | Windows | `etf-windows-amd64.zip` |
+            | macOS arm64 / amd64 | `etf-darwin-{arm64,amd64}.zip` |
+            | Linux amd64 / arm64 | `etf-linux-{amd64,arm64}.zip` |
+            | macOS / Linux | `etf-<平台>-install.sh`（`sudo bash` 运行） |
+
+            </details>
+
+            卸载：macOS/Linux 终端执行 `etf-uninstall`；Windows 在「设置 → 应用」里卸载。
 
             **macOS 首次截屏**需要在「系统设置 → 隐私与安全性 → 屏幕录制」里勾选 etf-gui 并重启程序。

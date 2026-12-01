@@ -94,7 +94,10 @@ foreach ($t in $Targets) {
     # 包内只用 ASCII 文件名 README.txt（zip 中文文件名跨平台乱码），中文说明保留在 dist 根目录
     Copy-Item "dist\使用说明.txt" (Join-Path $dir "README.txt") -Force
     if ($t.os -eq "windows") {
-        Copy-Item "etf-gui.exe","etf.exe","etfnet.dll","wintun.dll" $dir -Force
+        # 内核 DLL 优先取工程根目录，没有则取 third_party（CI 与干净 clone 用）
+        $dllDir = if (Test-Path "etfnet.dll") { "." } else { "third_party\windows" }
+        Copy-Item "etf-gui.exe","etf.exe" $dir -Force
+        Copy-Item (Join-Path $dllDir "etfnet.dll"),(Join-Path $dllDir "wintun.dll") $dir -Force
     } else {
         $bin = Join-Path $dir "etf"
         if (Test-Path $bin) { [IO.File]::Delete($bin) }
@@ -119,7 +122,7 @@ foreach ($t in $Targets) {
         $src = Join-Path $dir "src"
         New-Item -ItemType Directory -Force -Path (Join-Path $src "core"), (Join-Path $src "gui-fyne") | Out-Null
         Copy-Item "go.mod","go.sum" $src -Force
-        Copy-Item "$PSScriptRoot\build\src-build.sh" (Join-Path $src "build.sh") -Force
+        Copy-Item "$PSScriptRoot\packaging\src-build.sh" (Join-Path $src "build.sh") -Force
         Copy-Item "gui-fyne\*.go" (Join-Path $src "gui-fyne") -Force
         Copy-Item "core\*.go" (Join-Path $src "core") -Force
     }
@@ -144,7 +147,7 @@ Pop-Location
 
 # ---- mac/Linux 一键安装脚本（自解压：sudo bash xxx-install.sh） ----
 $Tar = "$env:SystemRoot\System32\tar.exe"
-$Hdr = Join-Path $PSScriptRoot "build\install-header.sh"
+$Hdr = Join-Path $PSScriptRoot "packaging\install-header.sh"
 if ((Test-Path $Tar) -and (Test-Path $Hdr)) {
     Write-Host "==> 4.5/6 生成 mac/Linux 一键安装脚本"
     $hdrRaw = [IO.File]::ReadAllText($Hdr, [Text.UTF8Encoding]::new($false))

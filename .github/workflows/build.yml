@@ -1,0 +1,280 @@
+name: build
+
+# 触发方式
+#  1) 打 tag（v1.2.3）→ 构建全部平台并自动创建 Release、上传所有产物
+#  2) 手动运行（Actions 页面 Run workflow）→ 只构建，产物在 Artifacts
+#  3) 推 main → 只构建，产物在 Artifacts（用于验证代码没坏）
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GO_VERSION: "1.23.12"          # 与本地 garble 兼容的版本
+  EASYTIER_VERSION: "v2.6.4"     # 网络内核（EasyTier 官方 release）
+
+jobs:
+  # ---------------------------------------------------------------- Windows
+  windows:
+    name: windows / amd64
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+          cache-dependency-path: go.sum
+
+      - name: 静态检查
+        shell: pwsh
+        run: |
+          go vet ./core ./gui
+          if ($LASTEXITCODE -ne 0) { throw "go vet 失败" }
+
+      - name: 编译（CLI + GUI）
+        shell: pwsh
+        run: |
+          $env:GOOS = "windows"; $env:GOARCH = "amd64"; $env:CGO_ENABLED = "0"
+          go build -trimpath -ldflags "-s -w -H windowsgui" -o etf-gui.exe ./gui
+          if ($LASTEXITCODE -ne 0) { throw "GUI 编译失败" }
+          go build -trimpath -ldflags "-s -w" -o etf.exe .
+          if ($LASTEXITCODE -ne 0) { throw "CLI 编译失败" }
+
+      - name: 校验 GUI 子系统（必须为 2，否则运行时会带黑窗口）
+        shell: pwsh
+        run: |
+          $fs = [IO.File]::OpenRead("$PWD\etf-gui.exe")
+          $br = New-Object IO.BinaryReader($fs)
+          $fs.Position = 0x3C; $pe = $br.ReadInt32(); $fs.Position = $pe + 0x5C
+          $sub = $br.ReadUInt16(); $br.Close()
+          Write-Host "Subsystem = $sub"
+          if ($sub -ne 2) { throw "GUI 子系统为 $sub，应为 2(GUI)" }
+
+      - name: 组装包目录
+        shell: pwsh
+        run: |
+          $dir = "dist/pkg/etf-windows-amd64"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          Copy-Item "使用说明.txt" "$dir/README.txt" -Force
+          Copy-Item "etf-gui.exe", "etf.exe" $dir -Force
+          Copy-Item "third_party/windows/etfnet.dll", "third_party/windows/wintun.dll" $dir -Force
+          # bsdtar --format zip：正斜杠路径、UTF-8 文件名，跨平台解压不乱码
+          tar --format zip -cf "dist/etf-windows-amd64.zip" -C $dir .
+          if ($LASTEXITCODE -ne 0) { throw "zip 打包失败" }
+
+      - name: 一键安装包（NSIS）
+        shell: pwsh
+        run: |
+          choco install nsis -y --no-progress | Out-Null
+          & "C:\Program Files (x86)\NSIS\makensis.exe" /V2 /DOUTFILE="dist\etf-windows-setup.exe" installer.nsi
+          if ($LASTEXITCODE -ne 0) { throw "NSIS 编译失败" }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-amd64
+          path: |
+            dist/etf-windows-amd64.zip
+            dist/etf-windows-setup.exe
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------- macOS
+  darwin:
+    name: darwin / ${{ matrix.arch }}
+    runs-on: macos-14
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            easytier_arch: aarch64
+          - arch: amd64
+            easytier_arch: x86_64
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+          cache-dependency-path: go.sum
+
+      - name: 编译（CLI + Fyne GUI）
+        run: |
+          set -euo pipefail
+          export GOOS=darwin GOARCH=${{ matrix.arch }} CGO_ENABLED=1
+          go build -trimpath -ldflags "-s -w" -o etf .
+          go build -trimpath -ldflags "-s -w" -o etf-gui ./gui-fyne
+          file etf etf-gui
+
+      - name: 取网络内核（EasyTier ${{ env.EASYTIER_VERSION }}）
+        run: sh packaging/fetch-core.sh macos ${{ matrix.easytier_arch }} "$EASYTIER_VERSION" .
+
+      - name: 组装包目录
+        run: |
+          set -euo pipefail
+          D="dist/pkg/etf-darwin-${{ matrix.arch }}"
+          mkdir -p "$D/src/core" "$D/src/gui-fyne"
+          cp 使用说明.txt "$D/README.txt"
+          mv etf etf-gui etfnet-core etfnet-cli "$D/"
+          cp go.mod go.sum "$D/src/"
+          cp packaging/src-build.sh "$D/src/build.sh"
+          cp gui-fyne/*.go "$D/src/gui-fyne/"
+          cp core/*.go "$D/src/core/"
+          ( cd "$D" && zip -qr "../../etf-darwin-${{ matrix.arch }}.zip" . )
+          ls -lh "dist/etf-darwin-${{ matrix.arch }}.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: darwin-${{ matrix.arch }}
+          path: dist/etf-darwin-${{ matrix.arch }}.zip
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------- Linux
+  linux:
+    name: linux / ${{ matrix.arch }}
+    # arm64 用 GitHub 官方 arm64 运行器原生编译（Fyne 需要 cgo）；
+    # 若该标签在你的账号下不可用，把下面 os 改成 ubuntu-latest 并删除 GUI 编译步骤即可（仅出 CLI）
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            os: ubuntu-latest
+            easytier_arch: x86_64
+          - arch: arm64
+            os: ubuntu-24.04-arm
+            easytier_arch: aarch64
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+          cache-dependency-path: go.sum
+
+      - name: 安装 GUI 编译依赖
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libgl1-mesa-dev xorg-dev libxkbcommon-dev
+
+      - name: 编译（CLI + Fyne GUI）
+        run: |
+          set -euo pipefail
+          export GOOS=linux GOARCH=${{ matrix.arch }}
+          CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o etf .
+          CGO_ENABLED=1 go build -trimpath -ldflags "-s -w" -o etf-gui ./gui-fyne
+          file etf etf-gui
+
+      - name: 取网络内核（EasyTier ${{ env.EASYTIER_VERSION }}）
+        run: sh packaging/fetch-core.sh linux ${{ matrix.easytier_arch }} "$EASYTIER_VERSION" .
+
+      - name: 组装包目录
+        run: |
+          set -euo pipefail
+          D="dist/pkg/etf-linux-${{ matrix.arch }}"
+          mkdir -p "$D/src/core" "$D/src/gui-fyne"
+          cp 使用说明.txt "$D/README.txt"
+          mv etf etf-gui etfnet-core etfnet-cli "$D/"
+          cp go.mod go.sum "$D/src/"
+          cp packaging/src-build.sh "$D/src/build.sh"
+          cp gui-fyne/*.go "$D/src/gui-fyne/"
+          cp core/*.go "$D/src/core/"
+          ( cd "$D" && zip -qr "../../etf-linux-${{ matrix.arch }}.zip" . )
+          ls -lh "dist/etf-linux-${{ matrix.arch }}.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-${{ matrix.arch }}
+          path: dist/etf-linux-${{ matrix.arch }}.zip
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------- macOS / Linux 一键安装脚本
+  install-scripts:
+    name: 一键安装脚本
+    needs: [darwin, linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: 生成自解压安装脚本
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          for target in darwin-arm64 darwin-amd64 linux-amd64 linux-arm64; do
+            os=${target%%-*}
+            arch=${target##*-}
+            zipf="artifacts/$target/etf-$target.zip"
+            [ -f "$zipf" ] || { echo "缺少 $zipf"; exit 1; }
+            tmp=$(mktemp -d)
+            unzip -q -o "$zipf" -d "$tmp"
+            case "$arch" in amd64) alt=x86_64 ;; arm64) alt=aarch64 ;; esac
+            sed -e "s/__OS__/$os/" -e "s/__ARCH__/$alt/" packaging/install-header.sh > "dist/etf-$target-install.sh"
+            # 打包主程序与内核
+            files="etf etfnet-core etfnet-cli"
+            [ -f "$tmp/etf-gui" ] && files="$files etf-gui"
+            ( cd "$tmp" && tar -czf "$OLDPWD/payload.tgz" $files )
+            cat payload.tgz >> "dist/etf-$target-install.sh"
+            chmod 755 "dist/etf-$target-install.sh"
+            rm -rf "$tmp" payload.tgz
+            echo "OK dist/etf-$target-install.sh"
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: install-scripts
+          path: dist/*-install.sh
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------- 发布
+  release:
+    name: 发布 Release
+    needs: [windows, darwin, linux, install-scripts]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: 列出产物
+        run: ls -lh dist
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
+          body: |
+            ## etf 快传 ${{ github.ref_name }}
+
+            | 平台 | 文件 | 说明 |
+            |---|---|---|
+            | Windows 10/11 x64 | `etf-windows-setup.exe` | 一键安装包（推荐） |
+            | Windows 10/11 x64 | `etf-windows-amd64.zip` | 免安装，解压即用 |
+            | macOS Apple Silicon | `etf-darwin-arm64.zip` | 含图形界面 |
+            | macOS Intel | `etf-darwin-amd64.zip` | 含图形界面 |
+            | Linux x64 | `etf-linux-amd64.zip` | 含图形界面 |
+            | Linux arm64 | `etf-linux-arm64.zip` | 含图形界面 |
+
+            macOS / Linux 也可用一键安装脚本：
+            `sudo bash etf-<平台>-install.sh`（安装到 /usr/local/bin，自带卸载 `etf-uninstall`）
+
+            **macOS 首次截屏**需要在「系统设置 → 隐私与安全性 → 屏幕录制」里勾选 etf-gui 并重启程序。

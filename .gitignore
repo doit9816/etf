@@ -23,6 +23,11 @@ easytier-cli*
 wintun.zip
 wintun.dll
 
+# ---- 例外：CI 打包必需的内核文件 ----
+# Windows 的 etfnet.dll（EasyTier FFI 产物，官方无下载）与 wintun.dll，
+# 必须入库，否则 GitHub Actions 构建出来的 Windows 包缺核心、无法组网。
+!/third_party/windows/*.dll
+
 # ---- 运行期数据 ----
 /etf-downloads/
 /etf.log

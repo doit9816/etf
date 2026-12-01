@@ -5,8 +5,14 @@ Unicode true
 !define APPNAME "etf快传"
 !define EXE     "etf-gui.exe"
 
+; 输出文件名可由命令行覆盖：makensis /DOUTFILE=dist\etf-windows-setup.exe
+; （CI 用 ASCII 名，避免中文路径在构建服务器上出问题；本地仍默认中文名）
+!ifndef OUTFILE
+  !define OUTFILE "dist\${APPNAME}安装包.exe"
+!endif
+
 Name        "${APPNAME}"
-OutFile     "dist\${APPNAME}安装包.exe"
+OutFile     "${OUTFILE}"
 InstallDir  "$PROGRAMFILES64\${APPNAME}"
 InstallDirRegKey HKLM "Software\${APPNAME}" "InstallDir"
 RequestExecutionLevel admin

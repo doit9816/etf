@@ -114,11 +114,12 @@ func (g *fyneGUI) buildShotTab(cfg guiConfig) fyne.CanvasObject {
 		widget.NewButton("浏览…", g.onBrowseShotDir), g.shotDirLE)
 
 	// 按钮行
-	btns := container.NewGridWithColumns(5,
+	btns := container.NewGridWithColumns(3,
 		widget.NewButton("截屏", func() { g.sm.captureMode(modeAnnotate) }),
 		widget.NewButton("截屏并复制", func() { g.sm.captureMode(modeCopy) }),
 		widget.NewButton("贴图", func() { g.sm.pinFromClipboardOrLatest() }),
 		widget.NewButton("显示/隐藏贴图", func() { g.sm.togglePins() }),
+		widget.NewButton("关闭全部贴图", func() { g.sm.closeAllPins() }),
 		widget.NewButton("打开文件夹", g.onOpenShotDir),
 	)
 
@@ -484,6 +485,13 @@ func (s *shotMgr) togglePins() {
 	} else {
 		s.g.setStatus("已恢复显示贴图")
 	}
+}
+
+// closeAllPins: 彻底销毁全部贴图窗口，重置隐藏状态
+func (s *shotMgr) closeAllPins() {
+	platformClosePins()
+	s.hidden = false
+	s.g.setStatus("已关闭全部贴图")
 }
 
 /* ---------------- 热键 ---------------- */

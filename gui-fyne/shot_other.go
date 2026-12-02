@@ -18,7 +18,8 @@ func platformClipboardImage() string              { return "" }
 func platformPin(path string, size fyne.Size) error {
 	return errUnsupported
 }
-func platformHidePins(hide bool)                                  {}
+func platformHidePins(hide bool)  {}
+func platformClosePins()          {}
 func platformRegisterHotkey(id int, spec string, fn func()) error { return errUnsupported }
 func platformUnregisterAll()                                      {}
 func platformHasScreenPermission() bool                           { return true }

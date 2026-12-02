@@ -125,6 +125,11 @@ func platformHidePins(hide bool) {
 	C.etfPinHideAll(v)
 }
 
+// platformClosePins 彻底销毁全部贴图窗口（不同于隐藏：回收窗口对象）
+func platformClosePins() {
+	C.etfPinCloseAll()
+}
+
 /* ---------------- 全局热键 ---------------- */
 
 var hotkeyFns = map[int]func(){}

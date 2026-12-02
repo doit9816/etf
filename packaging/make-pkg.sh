@@ -62,15 +62,33 @@ cat > "$APP/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-# 启动器：GUI 需 root 创建虚拟网卡；非 root 时用系统授权弹窗提权，并保留当前用户 HOME
+# 启动器：
+#  - 若网络核心已在运行（etfnet-cli node 能查到 VIP）→ 普通用户直接启动 GUI，
+#    无需 root、不弹密码框（组网核心已常驻，GUI 只是复用）。
+#  - 若核心未运行（冷启动/重启后首次）→ 才用系统授权弹窗提权启动 GUI，
+#    由 GUI 首次组网创建虚拟网卡（这一步才需要管理员密码）。
+#  - 已是 root 时直接启动。
 cat > "$MACOS/launch" <<'LAUNCH'
 #!/bin/sh
 DIR="$(cd "$(dirname "$0")" && pwd)"
+H="$HOME"
+
+# 已是 root：直接跑
 if [ "$(id -u)" -eq 0 ]; then
   exec "$DIR/etf-gui"
 fi
-H="$HOME"
-exec osascript -e "do shell script \"nohup env HOME='$H' '$DIR/etf-gui' >/dev/null 2>&1 &\" with administrator privileges"
+
+# 关键：核心已在运行则普通用户直接启动，避免每次双击都弹密码框、且提权易失败退出
+# etfnet-cli node 不需 root，能查到 "Virtual IP" 即视为核心可用
+if "$DIR/etfnet-cli" node 2>/dev/null | grep -q "Virtual IP"; then
+  exec env HOME="$H" "$DIR/etf-gui"
+fi
+
+# 冷启动：核心未运行，需要 root 创建虚拟网卡，弹一次系统授权
+# 用 nohup + 日志落盘，便于排查；保留当前用户 HOME 避免接收目录跑到 root 家目录
+LOG="$H/Library/Logs/etf/launch.log"
+mkdir -p "$(dirname "$LOG")" 2>/dev/null || true
+osascript -e "do shell script \"nohup env HOME='$H' '$DIR/etf-gui' >>'$LOG' 2>&1 &\" with administrator privileges" >/dev/null 2>&1
 LAUNCH
 chmod 755 "$MACOS/launch"
 

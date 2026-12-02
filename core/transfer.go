@@ -284,6 +284,8 @@ func probeDiscoverHandshake(cand, port string) (PeerInfo, bool) {
 
 // StartReceiver: 监听端口等待文件，收到后保存到 outDir（自动创建），事件通过 onEvent 输出（可为 nil）
 func StartReceiver(port, outDir string, onEvent func(msg string)) (*ReceiveListener, error) {
+	receiverStartMu.Lock()
+	defer receiverStartMu.Unlock()
 	if err := os.MkdirAll(outDir, 0o755); err != nil {
 		return nil, err
 	}

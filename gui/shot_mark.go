@@ -78,10 +78,11 @@ type markEditor struct {
 	colorIndex int
 	thick      int32
 
-	drawing  bool
-	sx, sy   int32 // 起点（图片坐标）
-	cx, cy   int32 // 上一个点（图片坐标）
-	snapshot []byte
+	drawing        bool
+	sx, sy         int32 // 起点（图片坐标）
+	cx, cy         int32 // 上一个点（图片坐标）
+	snapshot       []byte
+	mouseX, mouseY int32 // 当前鼠标客户区坐标，用于切换光标形状
 
 	undo [][]byte
 
@@ -343,7 +344,16 @@ func markWndProc(hwnd, msg, wp, lp uintptr) (ret uintptr) {
 		}
 		return 0
 	case win.WM_SETCURSOR:
-		win.SetCursor(win.LoadCursor(0, win.MAKEINTRESOURCE(hfIDC_CROSS)))
+		// 光标随位置变化：底部工具栏按钮=手型，图片区=十字，留白/拖动区=箭头
+		var id uintptr = hfIDC_ARROW
+		if ed.mouseY >= ed.dispH {
+			if ed.hitButton(ed.mouseX, ed.mouseY) != nil {
+				id = hfIDC_HAND
+			}
+		} else if ed.mouseX >= ed.imgOffX && ed.mouseX < ed.imgOffX+ed.dispW {
+			id = hfIDC_CROSS
+		}
+		win.SetCursor(win.LoadCursor(0, win.MAKEINTRESOURCE(id)))
 		return 1
 	}
 	return win.DefWindowProc(win.HWND(hwnd), mid, wp, lp)
@@ -521,6 +531,7 @@ func (ed *markEditor) onDown(lp uintptr) {
 
 func (ed *markEditor) onMove(lp uintptr) {
 	wx, wy := mkPt(lp)
+	ed.mouseX, ed.mouseY = wx, wy
 	if wy >= ed.dispH {
 		changed := false
 		for i := range ed.btns {

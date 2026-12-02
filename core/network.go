@@ -175,8 +175,19 @@ func getVirtualIP() string {
 
 // EnsureNetwork: 若 easytier 未运行，自动测速筛选节点并组网，返回本机虚拟 IP。
 // 优先使用 easytier_ffi.dll 进程内组网（无需外部 exe），否则拉起 easytier-core 子进程。
+// 组网/接收端口的进程内互斥：GUI 启动时自动恢复、点连接、点共享可能并发
+// 调用，若不串行化，多个 goroutine 会同时通过"未运行"检查并各自启动实例，
+// 造成 11010/9321 端口重复占用、重复组网（表现为卡住/"正忙"）。
+var (
+	netEnsureMu     sync.Mutex
+	receiverStartMu sync.Mutex
+)
+
 // 日志通过 logf 回调输出（可为 nil，等效打印到 stdout）。
 func EnsureNetwork(name, secret string, customNodes []string, top int, staticVIP string, logf func(string)) (string, error) {
+	netEnsureMu.Lock()
+	defer netEnsureMu.Unlock()
+
 	say := func(format string, a ...any) {
 		msg := fmt.Sprintf(format, a...)
 		if logf != nil {

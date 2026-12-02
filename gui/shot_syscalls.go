@@ -35,6 +35,8 @@ const (
 
 	hfIDC_CROSS = 32515
 	hfIDC_ARROW = 32512
+	hfIDC_HAND  = 32649 // IDC_HAND：按钮悬停
+	hfIDC_SIZE  = 32642 // IDC_SIZENWSE：拖动留白区
 
 	hfWM_APP_TRIGGER       = win.WM_APP + 1 // wparam=动作id：执行截屏/贴图动作
 	hfWM_APP_APPLY_HOT     = win.WM_APP + 2 // lparam=*hotApplyReq：注册/注销热键

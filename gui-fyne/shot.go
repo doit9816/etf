@@ -365,7 +365,15 @@ func (s *shotMgr) save(img image.Image) (string, error) {
 	path := filepath.Join(dir, name)
 	f, err := os.Create(path)
 	if err != nil {
-		return "", err
+		// 保存目录不可写（典型原因：曾用 sudo 运行导致目录变 root 属主）。
+		// 退回备用目录，保证截图不丢。
+		alt := filepath.Join(fallbackLogDir(err), "shots")
+		os.MkdirAll(alt, 0o755)
+		path = filepath.Join(alt, name)
+		if f, err = os.Create(path); err != nil {
+			return "", err
+		}
+		s.g.logf("[截图] 目录不可写，已改存 %s", alt)
 	}
 	defer f.Close()
 	if err := png.Encode(f, img); err != nil {

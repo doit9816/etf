@@ -78,10 +78,36 @@ func rotateLog() {
 		os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 	if err != nil {
 		logFile = nil
+		// 日志目录不可写（典型原因：曾用 sudo 运行导致目录变 root 属主）。
+		// 自愈：改用可写的回退目录，保证日志不静默丢失。
+		if alt := fallbackLogDir(err); alt != "" {
+			logFileDir = alt
+			_ = os.MkdirAll(alt, 0o755)
+			if f2, err2 := os.OpenFile(filepath.Join(alt, "etf-"+day+".log"),
+				os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644); err2 == nil {
+				logFile = f2
+				logDay = day
+			}
+		}
 		return
 	}
 	logFile = f
 	logDay = day
+}
+
+// fallbackLogDir: 主日志目录不可写时，返回备用目录（含失败原因说明文件）
+func fallbackLogDir(cause error) string {
+	var dir string
+	if home, err := os.UserHomeDir(); err == nil {
+		dir = filepath.Join(home, "Library", "Logs", "etf-fallback")
+	}
+	if dir == "" {
+		dir = "/tmp/etf-logs"
+	}
+	_ = os.WriteFile(filepath.Join(dir, "README.txt"), []byte(
+		"主日志目录不可写，日志写到这里。\n原因: "+cause.Error()+
+			"\n修复: 在终端执行  sudo chown -R $(whoami) ~/Library/Logs/etf\n"), 0o644)
+	return dir
 }
 
 // writeLog: 追加一行到文件（并发安全度足够：单次 Write）

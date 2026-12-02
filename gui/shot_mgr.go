@@ -431,6 +431,14 @@ func (m *shotMgr) doAction(id int) {
 	if m.g != nil {
 		m.g.logf("[热键] 收到动作 id=%d（%s）", id, hkNames[id])
 	}
+	// overlay/标注窗口打开期间（模态循环会继续派发 WM_HOTKEY），
+	// 忽略再次触发的截屏/贴图，否则会嵌套出多层全屏窗口
+	if m.ov != nil || m.mark != nil {
+		if m.g != nil {
+			m.g.logf("[热键] 截屏/标注进行中，忽略重复触发 id=%d", id)
+		}
+		return
+	}
 	switch id {
 	case hkShot:
 		m.doShot(false)

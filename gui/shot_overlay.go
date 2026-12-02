@@ -80,10 +80,11 @@ func (m *shotMgr) runOverlay() (*shotSel, bool) {
 	win.SetFocus(hwnd)
 	win.InvalidateRect(hwnd, nil, false)
 
-	// 模态消息循环
+	// 模态消息循环（不过滤窗口：overlay 打开期间热键线程的心跳等
+	// 消息也要继续处理，否则 watchdog 会误报消息循环无响应）
 	var msg win.MSG
 	for {
-		r := win.GetMessage(&msg, o.hwnd, 0, 0)
+		r := win.GetMessage(&msg, 0, 0, 0)
 		if r <= 0 || o.finished {
 			break
 		}
@@ -174,7 +175,8 @@ func overlayPt(lp uintptr) (int32, int32) {
 	return x, y
 }
 
-func overlayWndProc(hwnd, msg, wp, lp uintptr) uintptr {
+func overlayWndProc(hwnd, msg, wp, lp uintptr) (ret uintptr) {
+	defer shotRecover("overlayWndProc")
 	m := gShot
 	if m == nil || m.ov == nil {
 		return win.DefWindowProc(win.HWND(hwnd), uint32(msg), wp, lp)

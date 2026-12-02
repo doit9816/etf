@@ -171,6 +171,10 @@ func (g *etfGUI) recvDir() string {
 }
 
 func main() {
+	// 必须在任何窗口/GDI 调用之前：让截屏坐标与物理像素一致（否则
+	// 高 DPI 缩放屏幕上截图内容错位、边缘发黑）
+	enableDPIAware()
+
 	// 已有实例在跑（可能缩在托盘里）就唤出它的窗口，不再起第二份
 	if !acquireSingleInstance() {
 		return

@@ -65,9 +65,18 @@ static void etfPinCreateOnMain(NSString *path, int x, int y, double scale) {
     NSImage *img = [[NSImage alloc] initWithContentsOfFile:path];
     if (img == nil) return;
 
-    NSSize sz = [img size];
-    double w = sz.width * (scale > 0 ? scale : 1.0);
-    double h = sz.height * (scale > 0 ? scale : 1.0);
+    NSSize sz = [img size]; // 点尺寸（Retina 的 2x PNG 已自动除以 backing scale）
+    double k = (scale > 0 ? scale : 1.0);
+    // scale<=0 时自动缩到主屏 3/4 以内，免得整屏铺满
+    if (scale <= 0) {
+        NSRect sf = [[NSScreen mainScreen] frame];
+        double maxW = sf.size.width * 0.75;
+        double maxH = sf.size.height * 0.75;
+        if (maxW > 0 && sz.width > maxW) k = maxW / sz.width;
+        if (maxH > 0 && sz.height * k > maxH) k = maxH / sz.height;
+    }
+    double w = sz.width * k;
+    double h = sz.height * k;
     if (w < 20) w = 20;
     if (h < 20) h = 20;
 

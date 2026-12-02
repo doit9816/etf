@@ -6,7 +6,6 @@ package main
 
 import (
 	"fmt"
-	"image"
 	_ "image/png"
 	"os"
 	"os/exec"
@@ -109,28 +108,12 @@ func platformPin(path string, size fyne.Size) error {
 	// 每张贴图错开 24px，避免完全重叠
 	off := 24 * ((pinSeq - 1) % 6)
 
-	// 太大就缩到屏幕的 2/3，免得整屏铺满
-	scale := 1.0
-	if f, err := os.Open(path); err == nil {
-		if cfg, _, err := image.DecodeConfig(f); err == nil {
-			if cw, ch := float64(cfg.Width), float64(cfg.Height); cw > 0 && ch > 0 {
-				maxW, maxH := float64(size.Width)*0.75, float64(size.Height)*0.75
-				if maxW > 0 && maxH > 0 {
-					if k := maxW / cw; k < scale {
-						scale = k
-					}
-					if k := maxH / ch; k < scale {
-						scale = k
-					}
-				}
-			}
-		}
-		f.Close()
-	}
-
+	// 自动缩小交给 Cocoa 层：Retina 下 PNG 是 2x 像素，而 NSImage 的
+	// size 返回点（已除以 backing scale），Go 层拿像素去算会把贴图
+	// 缩小一半，所以 scale 传 0，由 etfPinCreateOnMain 按屏幕点尺寸算
 	cs := C.CString(path)
 	defer C.free(unsafePointer(cs))
-	C.etfPinCreate(cs, C.int(120+off), C.int(140+off), C.double(scale))
+	C.etfPinCreate(cs, C.int(120+off), C.int(140+off), C.double(0))
 	return nil
 }
 

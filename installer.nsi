@@ -23,7 +23,11 @@ RequestExecutionLevel admin
 !define MUI_ABORTWARNING
 !define MUI_FINISHPAGE_RUN         "$INSTDIR\${EXE}"
 !define MUI_FINISHPAGE_RUN_TEXT    "立即运行 ${APPNAME}"
+; 允许用户在安装时选择目录；升级时选旧目录即可覆盖安装
+!define MUI_DIRECTORYPAGE_TEXT_TOP      "请选择 ${APPNAME} 的安装目录。$\r$\n$\r$\n升级安装时请选择与旧版本相同的目录，以便直接覆盖更新。"
+!define MUI_DIRECTORYPAGE_TEXT_DESTINATION "安装目录："
 !insertmacro MUI_PAGE_WELCOME
+!insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM

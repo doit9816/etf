@@ -59,6 +59,7 @@ func (m *shotMgr) createPin(bgra []byte, w, h int) {
 	p := &pinWindow{hwnd: hwnd, m: m, bgra: bgra, w: w, h: h, scale: 1, x: x, y: y}
 	m.pins[hwnd] = p
 	m.pinsHidden = false
+	mouseHookEnsure() // 滚轮缩放需要低级鼠标钩子，有贴图才装
 	p.redraw(true)
 	// ULW 只更新内容不显示窗口，须显式显示（不抢焦点）
 	win.SetWindowPos(hwnd, win.HWND_TOPMOST, 0, 0, 0, 0,
@@ -186,6 +187,9 @@ func (p *pinWindow) wndProc(mid uint32, wp, lp uintptr) (uintptr, bool) {
 		return 0, true
 	case win.WM_DESTROY:
 		delete(p.m.pins, p.hwnd)
+		if len(p.m.pins) == 0 {
+			mouseHookRemove() // 没有贴图了，卸掉钩子，避免拖累热键线程
+		}
 		return 0, true
 	}
 	return 0, false

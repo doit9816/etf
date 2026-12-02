@@ -143,12 +143,12 @@ func (m *shotMgr) runMarkEditor(src *shotSel, copyAfter bool) ([]byte, int, int,
 	ed.thick = int32(math.Max(2, math.Round(3/ed.scale)))
 
 	const barMinW = int32(470)
-	ed.winW = ed.dispW
+	ed.imgOffX = 6 // 图片贴左，右侧留白给工具栏；不再水平居中导致“偏右”
+	ed.winW = ed.dispW + ed.imgOffX*2
 	if ed.winW < barMinW {
 		ed.winW = barMinW
 	}
 	ed.winH = ed.dispH + ed.barH
-	ed.imgOffX = (ed.winW - ed.dispW) / 2
 
 	// 画布 DIB
 	screenDC := win.GetDC(0)
@@ -201,7 +201,7 @@ func (m *shotMgr) runMarkEditor(src *shotSel, copyAfter bool) ([]byte, int, int,
 
 	var msg win.MSG
 	for {
-		r := win.GetMessage(&msg, hwnd, 0, 0)
+		r := win.GetMessage(&msg, 0, 0, 0) // 不过滤窗口：心跳等消息继续处理
 		if r <= 0 || ed.finished {
 			break
 		}
@@ -268,7 +268,8 @@ func (ed *markEditor) layoutButtons() {
 	}
 }
 
-func markWndProc(hwnd, msg, wp, lp uintptr) uintptr {
+func markWndProc(hwnd, msg, wp, lp uintptr) (ret uintptr) {
+	defer shotRecover("markWndProc")
 	m := gShot
 	if m == nil || m.mark == nil {
 		return win.DefWindowProc(win.HWND(hwnd), uint32(msg), wp, lp)
@@ -420,6 +421,14 @@ func (ed *markEditor) paintBar(hdc win.HDC) {
 	}
 }
 
+/* ---------------- 窗口拖动 ---------------- */
+
+// startDrag: 交给系统标题栏拖动逻辑（无边框窗口通用做法）
+func (ed *markEditor) startDrag() {
+	win.ReleaseCapture()
+	win.SendMessage(ed.hwnd, win.WM_NCLBUTTONDOWN, win.HTCAPTION, 0)
+}
+
 /* ---------------- 交互 ---------------- */
 
 func (ed *markEditor) hitButton(wx, wy int32) *mkButton {
@@ -437,10 +446,13 @@ func (ed *markEditor) onDown(lp uintptr) {
 	if wy >= ed.dispH {
 		if b := ed.hitButton(wx, wy); b != nil {
 			ed.onButton(b)
+		} else {
+			ed.startDrag() // 工具栏空白处拖动窗口
 		}
 		return
 	}
 	if wx < ed.imgOffX || wx >= ed.imgOffX+ed.dispW {
+		ed.startDrag() // 图片两侧留白拖动窗口
 		return
 	}
 	ix, iy := ed.toImage(wx, wy)

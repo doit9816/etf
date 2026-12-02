@@ -41,7 +41,25 @@ const (
 	hfWM_APP_QUIT          = win.WM_APP + 3 // 退出热键线程
 	hfWM_APP_TRIGGER_PIN   = win.WM_APP + 4 // wparam=请求序号：贴指定截图
 	hfWM_APP_TRIGGER_CLEAR = win.WM_APP + 5 // 清空截图记录
+	hfWM_APP_HEARTBEAT     = win.WM_APP + 6 // 心跳：主线程 watchdog 探测热键线程存活
 )
+
+// enableDPIAware: 声明进程 DPI 感知。截屏模块直接抓物理屏幕像素，
+// 若进程 DPI unaware，选区坐标/虚拟屏尺寸是逻辑值（被系统缩放过），
+// 与物理像素位图错位——表现为截图内容偏移、边缘发黑。必须早于任何
+// 窗口/GDI 调用调用（main 最开头）。
+func enableDPIAware() {
+	shcore := syscall.NewLazyDLL("shcore.dll")
+	if p := shcore.NewProc("SetProcessDpiAwareness"); p.Find() == nil {
+		// PROCESS_PER_MONITOR_DPI_AWARE = 2
+		if hr, _, _ := p.Call(uintptr(2)); hr == 0 {
+			return
+		}
+	}
+	// 老系统退回 user32
+	user32 := syscall.NewLazyDLL("user32.dll")
+	user32.NewProc("SetProcessDPIAware").Call()
+}
 
 var (
 	libUser32                 = syscall.NewLazyDLL("user32.dll")

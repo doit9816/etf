@@ -67,7 +67,13 @@ func (g *etfGUI) captureHotkey() (string, bool) {
 }
 
 func newKbdHookProc() uintptr {
-	return syscall.NewCallback(func(nCode, wp, lp uintptr) uintptr {
+	return syscall.NewCallback(func(nCode, wp, lp uintptr) (ret uintptr) {
+		defer func() {
+			if r := recover(); r != nil {
+				writeLog(fmt.Sprintf("[热键] 键盘钩子内部错误: %v", r))
+				ret = hfCallNextHookEx(kbdHook, int32(nCode), wp, lp)
+			}
+		}()
 		return kbdProcImpl(int32(nCode), wp, lp)
 	})
 }

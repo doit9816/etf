@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"sort"
 	"strings"
 	"sync"
@@ -81,6 +82,8 @@ type shotMgr struct {
 	pins       map[win.HWND]*pinWindow
 	pinsHidden bool
 
+	lastBeat time.Time // 心跳：热键线程最近一次处理 watchdog 消息的时间
+
 	// 主线程 → 热键线程 的 pin/清空请求
 	pinReqs   map[int]string
 	pinReqSeq int
@@ -89,6 +92,14 @@ type shotMgr struct {
 }
 
 var gShot *shotMgr
+
+// shotRecover: 截屏模块兜底——任何窗口过程/动作里的 panic 都降级为日志，
+// 不让整个程序退出（windowsgui 下 panic 无输出、直接闪退）
+func shotRecover(where string) {
+	if r := recover(); r != nil {
+		writeLog(fmt.Sprintf("[截屏] 内部错误(%s): %v\n%s", where, r, debug.Stack()))
+	}
+}
 
 func shotDirDefault() string {
 	home, err := os.UserHomeDir()
@@ -216,7 +227,14 @@ var (
 )
 
 // mouseHookProc: 低级鼠标钩子——滚轮时光标下若为贴图窗口则执行缩放并吞掉事件
-func mouseHookProc(nCode int32, wp, lp uintptr) uintptr {
+func mouseHookProc(nCode int32, wp, lp uintptr) (ret uintptr) {
+	defer func() {
+		// 钩子回调里绝不能 panic：会导致钩子被系统移除甚至进程异常退出
+		if r := recover(); r != nil {
+			writeLog(fmt.Sprintf("[热键] 鼠标钩子内部错误: %v\n%s", r, debug.Stack()))
+			ret = hfCallNextHookEx(mouseHookHandle, nCode, wp, lp)
+		}
+	}()
 	if nCode == hfHC_ACTION && wp == hfWM_MOUSEWHEEL {
 		m := gShot
 		if m != nil {
@@ -248,13 +266,38 @@ func mouseHookProc(nCode int32, wp, lp uintptr) uintptr {
 	}
 	return hfCallNextHookEx(mouseHookHandle, nCode, wp, lp)
 }
-
 func (m *shotMgr) start(g *etfGUI) {
 	m.g = g
 	m.ready = make(chan struct{})
 	gShot = m
 	go m.loop()
 	<-m.ready
+}
+
+// mouseHookEnsure/Remove: 低级鼠标钩子懒加载——只在有贴图窗口时安装
+// （用途仅滚轮缩放贴图；常驻钩子在部分环境会拖垮热键线程消息循环）
+func mouseHookEnsure() {
+	if mouseHookProcP == 0 {
+		mouseHookProcP = syscall.NewCallback(mouseHookProc)
+	}
+	if mouseHookHandle != 0 {
+		return
+	}
+	mouseHookHandle = hfSetWindowsHookExW(hfWH_MOUSE_LL, mouseHookProcP, 0, 0)
+	if m := gShot; m != nil && m.g != nil {
+		m.g.logf("[热键] 鼠标钩子安装: handle=0x%x", mouseHookHandle)
+	}
+}
+
+func mouseHookRemove() {
+	if mouseHookHandle == 0 {
+		return
+	}
+	hfUnhookWindowsHookEx(mouseHookHandle)
+	mouseHookHandle = 0
+	if m := gShot; m != nil && m.g != nil {
+		m.g.logf("[热键] 鼠标钩子已卸载（无贴图）")
+	}
 }
 
 func (m *shotMgr) loop() {
@@ -273,13 +316,13 @@ func (m *shotMgr) loop() {
 	win.RegisterClassEx(&wc)
 	m.hwnd = win.CreateWindowEx(0, cn, cn, 0, 0, 0, 0, 0,
 		win.HWND_MESSAGE, 0, hInst, nil)
-	// 常驻低级鼠标钩子：滚轮缩放贴图（Snipaste 同款方案，WM_MOUSEWHEEL
-	// 不依赖键盘焦点，任何窗口在前台都能缩放光标下的贴图）
-	if mouseHookProcP == 0 {
-		mouseHookProcP = syscall.NewCallback(mouseHookProc)
+	if m.g != nil {
+		m.g.logf("[热键] 热键窗口创建: hwnd=0x%x", m.hwnd)
 	}
-	mouseHookHandle = hfSetWindowsHookExW(hfWH_MOUSE_LL, mouseHookProcP, 0, 0)
 	close(m.ready)
+
+	// 心跳监控：主线程每 3s 发一次心跳消息，若 8s 无应答说明消息循环卡死
+	go m.watchdog()
 
 	var msg win.MSG
 	for {
@@ -287,13 +330,47 @@ func (m *shotMgr) loop() {
 		if r == 0 {
 			break
 		}
+		if r < 0 {
+			if m.g != nil {
+				m.g.logf("[热键] GetMessage 错误，消息循环退出")
+			}
+			break
+		}
 		win.TranslateMessage(&msg)
 		win.DispatchMessage(&msg)
 	}
+	mouseHookRemove()
 	close(m.exited)
+	if m.g != nil {
+		m.g.logf("[热键] 热键线程已退出")
+	}
 }
 
-func shotWndProc(hwnd, msg, wp, lp uintptr) uintptr {
+// watchdog: 心跳监测（主进程 goroutine，只记日志不自愈）
+func (m *shotMgr) watchdog() {
+	const beatInterval = 3 * time.Second
+	const deadAfter = 8 * time.Second
+	m.lastBeat = time.Now()
+	t := time.NewTicker(beatInterval)
+	defer t.Stop()
+	for range t.C {
+		select {
+		case <-m.exited:
+			return
+		default:
+		}
+		if m.hwnd == 0 {
+			continue
+		}
+		win.PostMessage(m.hwnd, hfWM_APP_HEARTBEAT, 0, 0)
+		if time.Since(m.lastBeat) > deadAfter {
+			m.g.logf("[热键] 消息循环无响应（超过 %v 未处理心跳），热键/截屏按钮将失灵", deadAfter)
+		}
+	}
+}
+
+func shotWndProc(hwnd, msg, wp, lp uintptr) (ret uintptr) {
+	defer shotRecover("shotWndProc")
 	m := gShot
 	if m == nil {
 		return win.DefWindowProc(win.HWND(hwnd), uint32(msg), wp, lp)
@@ -337,6 +414,9 @@ func shotWndProc(hwnd, msg, wp, lp uintptr) uintptr {
 	case hfWM_APP_TRIGGER_CLEAR:
 		m.clearShots()
 		return 0
+	case hfWM_APP_HEARTBEAT:
+		m.lastBeat = time.Now()
+		return 0
 	case hfWM_APP_QUIT:
 		m.cleanup()
 		win.PostQuitMessage(0)
@@ -346,6 +426,9 @@ func shotWndProc(hwnd, msg, wp, lp uintptr) uintptr {
 }
 
 func (m *shotMgr) doAction(id int) {
+	if m.g != nil {
+		m.g.logf("[热键] 收到动作 id=%d（%s）", id, hkNames[id])
+	}
 	switch id {
 	case hkShot:
 		m.doShot(false)
@@ -449,6 +532,8 @@ func (m *shotMgr) applyAll() error {
 		}
 		if err := m.registerOne(hid, s); err != nil {
 			errs = append(errs, err.Error())
+		} else {
+			m.g.logf("[热键] %s（%s）注册成功", hkNames[hid], s)
 		}
 	}
 	if len(errs) > 0 {
@@ -575,10 +660,7 @@ func (m *shotMgr) togglePins() {
 }
 
 func (m *shotMgr) cleanup() {
-	if mouseHookHandle != 0 {
-		hfUnhookWindowsHookEx(mouseHookHandle)
-		mouseHookHandle = 0
-	}
+	mouseHookRemove()
 	for hwnd := range m.pins {
 		win.DestroyWindow(hwnd)
 	}

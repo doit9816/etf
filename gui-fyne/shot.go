@@ -268,6 +268,20 @@ func (s *shotMgr) trigger(id int) {
 	}
 }
 
+// safeTrigger: 热键触发的统一入口，拦截 panic——否则任何一个
+// 截图/贴图环节出错都会让整个进程退出（等同 Windows 的"点截屏退出"）
+func (s *shotMgr) safeTrigger(id int) {
+	defer func() {
+		if r := recover(); r != nil {
+			s.g.logf("[热键] %s 处理异常已拦截: %v", hkNames[id], r)
+			s.mu.Lock()
+			s.busy = false
+			s.mu.Unlock()
+		}
+	}()
+	s.trigger(id)
+}
+
 // captureMode: 选区截屏 → 标注编辑器 → 按 mode 落盘/复制/贴图
 func (s *shotMgr) captureMode(mode shotMode) {
 	s.mu.Lock()
@@ -282,6 +296,9 @@ func (s *shotMgr) captureMode(mode shotMode) {
 	}
 	go func() {
 		defer func() {
+			if r := recover(); r != nil {
+				s.g.logf("[截图] 内部错误已拦截: %v", r)
+			}
 			s.mu.Lock()
 			s.busy = false
 			s.mu.Unlock()
@@ -470,7 +487,7 @@ func (s *shotMgr) startHotkeys() {
 	}
 	for id, spec := range s.hotkeys {
 		id, spec := id, spec
-		if err := platformRegisterHotkey(id, spec, func() { s.trigger(id) }); err != nil {
+		if err := platformRegisterHotkey(id, spec, func() { s.safeTrigger(id) }); err != nil {
 			s.g.logf("[热键] %s(%s) 注册失败: %v", hkNames[id], spec, err)
 			continue
 		}
@@ -518,7 +535,7 @@ func (g *fyneGUI) onHotDisableToggle(on bool) {
 
 // setHotkey: 更新并持久化单个热键
 func (s *shotMgr) setHotkey(id int, spec string) error {
-	if err := platformRegisterHotkey(id, spec, func() { s.trigger(id) }); err != nil {
+	if err := platformRegisterHotkey(id, spec, func() { s.safeTrigger(id) }); err != nil {
 		return err
 	}
 	s.hotkeys[id] = spec

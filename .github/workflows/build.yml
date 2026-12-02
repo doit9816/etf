@@ -300,8 +300,8 @@ jobs:
             | 平台 | 双击安装包 | 说明 |
             |---|---|---|
             | Windows 10/11 x64 | `etf-windows-setup.exe` | 双击安装，装完自动启动 |
-            | macOS Apple Silicon | `etf-darwin-arm64.pkg` | 双击安装到 /usr/local/bin |
-            | macOS Intel | `etf-darwin-amd64.pkg` | 双击安装到 /usr/local/bin |
+            | macOS Apple Silicon | `etf-darwin-arm64.pkg` | 双击装到「应用程序」，带图标可双击启动 |
+            | macOS Intel | `etf-darwin-amd64.pkg` | 双击装到「应用程序」，带图标可双击启动 |
             | Ubuntu/Debian x64 | `etf-linux-amd64_*.deb` | 双击用软件中心安装 |
             | Ubuntu/Debian arm64 | `etf-linux-arm64_*.deb` | 双击用软件中心安装 |
             | Fedora/RHEL x64 | `etf-linux-amd64-*.rpm` | 双击安装 |
@@ -318,7 +318,9 @@ jobs:
 
             </details>
 
-            卸载：macOS/Linux 终端执行 `etf-uninstall`；Windows 在「设置 → 应用」里卸载。
+            卸载：macOS/Linux 终端执行 `etf-uninstall`（macOS 会同时删除「应用程序/etf 快传.app」）；Windows 在「设置 → 应用」里卸载。
+
+            **macOS 安装后**：在「应用程序」里找到「etf 快传」图标双击启动（首次弹系统授权框，输入开机密码允许即可，组网需管理员权限创建虚拟网卡）。
 
             **macOS 首次截屏**需要在「系统设置 → 隐私与安全性 → 屏幕录制」里勾选 etf-gui 并重启程序。
 

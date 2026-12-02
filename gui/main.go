@@ -91,6 +91,7 @@ type etfGUI struct {
 	mw           *walk.MainWindow
 	tabs         *walk.TabWidget
 	nameLE       *walk.LineEdit
+	connectBtn   *walk.PushButton
 	saveLE       *walk.LineEdit
 	peerCB       *walk.ComboBox
 	logTE        *walk.TextEdit
@@ -210,7 +211,7 @@ func main() {
 						Layout: HBox{Margins: Margins{}, Spacing: 6},
 						Children: []Widget{
 							LineEdit{AssignTo: &g.nameLE, CueBanner: "与对方约定一致的接收码", Text: cfg.Name},
-							PushButton{Text: "连接", MinSize: Size{Width: 76}, MaxSize: Size{Width: 76}, OnClicked: g.onConnectOnly},
+							PushButton{AssignTo: &g.connectBtn, Text: "连接", MinSize: Size{Width: 76}, MaxSize: Size{Width: 76}, OnClicked: g.onConnectToggle},
 						},
 					},
 				},
@@ -458,7 +459,78 @@ func (g *etfGUI) ensureNet(name, secret string) error {
 	g.receiver = rl
 	g.mu.Unlock()
 	g.logf("[网络] 已连接，本机地址: %s（接收目录: %s）", vip, g.recvDir())
+	g.syncConnectBtn()
 	return nil
+}
+
+// isConnected: 是否已成功组网（拿到虚拟 IP 即视为已连接）
+func (g *etfGUI) isConnected() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.localVIP != ""
+}
+
+// syncConnectBtn: 按当前连接状态刷新顶部按钮文字（连接 / 停止）
+func (g *etfGUI) syncConnectBtn() {
+	text := "连接"
+	if g.isConnected() {
+		text = "停止"
+	}
+	g.mw.Synchronize(func() {
+		if g.connectBtn != nil {
+			g.connectBtn.SetText(text)
+		}
+	})
+}
+
+// onConnectToggle: 未连接则连接，已连接则断开
+func (g *etfGUI) onConnectToggle() {
+	if g.isConnected() {
+		g.onDisconnect()
+		return
+	}
+	g.onConnectOnly()
+}
+
+// onDisconnect: 断开网络（停核心 + 接收监听），清空设备列表，按钮回到「连接」
+func (g *etfGUI) onDisconnect() {
+	g.mu.Lock()
+	if g.busy {
+		g.mu.Unlock()
+		return
+	}
+	g.busy = true
+	g.mu.Unlock()
+	g.setStatus("正在断开网络…")
+	go func() {
+		defer func() {
+			g.mu.Lock()
+			g.busy = false
+			g.mu.Unlock()
+		}()
+
+		g.mu.Lock()
+		rl := g.receiver
+		g.receiver = nil
+		g.localVIP = ""
+		g.peers = nil
+		g.mu.Unlock()
+
+		if rl != nil {
+			rl.Stop()
+		}
+		core.StopNetwork(func(s string) { g.logf("%s", s) })
+
+		g.mw.Synchronize(func() {
+			clearCombo(g.peerCB)
+			clearCombo(g.mountCB)
+			g.peerCB.SetModel(nil)
+			g.mountCB.SetModel(nil)
+		})
+		g.setStatus("已断开网络，可重新连接")
+		g.logf("[网络] 已手动断开")
+		g.syncConnectBtn()
+	}()
 }
 
 // refreshPeers: 自动发现网段内的可发送节点，填入下拉框

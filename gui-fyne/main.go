@@ -81,6 +81,7 @@ func dlDirOf() string {
 type fyneGUI struct {
 	w            fyne.Window
 	nameLE       *widget.Entry
+	connectBtn   *widget.Button
 	saveLE       *widget.Entry
 	peerSel      *widget.Select
 	logTE        *widget.Entry
@@ -186,9 +187,9 @@ func main() {
 	g.bar = widget.NewProgressBar()
 	g.shareBtn = widget.NewButton("开始共享（把本机目录发布给远端）", g.onShareToggle)
 
-	// 顶部：文件接收码（两个功能共用）+ 一键连接
-	connectBtn := widget.NewButton("连接", g.onConnectOnly)
-	codeRow := container.NewBorder(nil, nil, widget.NewLabel("文件接收码:"), connectBtn, g.nameLE)
+	// 顶部：文件接收码（两个功能共用）+ 一键连接/断开
+	g.connectBtn = widget.NewButton("连接", g.onConnectToggle)
+	codeRow := container.NewBorder(nil, nil, widget.NewLabel("文件接收码:"), g.connectBtn, g.nameLE)
 
 	// Tab 1：文件互传
 	dirRow := container.NewBorder(nil, nil, widget.NewLabel("接收目录:"), widget.NewButton("浏览…", g.onBrowseDir), g.saveLE)
@@ -344,7 +345,80 @@ func (g *fyneGUI) ensureNet(name string) error {
 	g.receiver = rl
 	g.mu.Unlock()
 	g.logf("[网络] 已连接，本机地址: %s（接收目录: %s）", vip, g.recvDir())
+	g.syncConnectBtn()
 	return nil
+}
+
+// isConnected: 是否已成功组网（拿到虚拟 IP 即视为已连接）
+func (g *fyneGUI) isConnected() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.localVIP != ""
+}
+
+// syncConnectBtn: 按当前连接状态刷新顶部按钮文字（连接 / 停止）
+func (g *fyneGUI) syncConnectBtn() {
+	text := "连接"
+	if g.isConnected() {
+		text = "停止"
+	}
+	g.ui(func() {
+		if g.connectBtn != nil {
+			g.connectBtn.SetText(text)
+		}
+	})
+}
+
+// onConnectToggle: 未连接则连接，已连接则断开
+func (g *fyneGUI) onConnectToggle() {
+	if g.isConnected() {
+		g.onDisconnect()
+		return
+	}
+	g.onConnectOnly()
+}
+
+// onDisconnect: 断开网络（停核心 + 接收监听），清空设备列表，按钮回到「连接」
+func (g *fyneGUI) onDisconnect() {
+	g.mu.Lock()
+	if g.busy {
+		g.mu.Unlock()
+		return
+	}
+	g.busy = true
+	g.mu.Unlock()
+	g.setStatus("正在断开网络…")
+	go func() {
+		defer func() {
+			g.mu.Lock()
+			g.busy = false
+			g.mu.Unlock()
+		}()
+
+		g.mu.Lock()
+		rl := g.receiver
+		g.receiver = nil
+		g.localVIP = ""
+		g.peers = nil
+		g.mu.Unlock()
+
+		if rl != nil {
+			rl.Stop()
+		}
+		core.StopNetwork(func(s string) { g.logf("%s", s) })
+
+		g.ui(func() {
+			g.peerSel.Options = nil
+			g.mountSel.Options = nil
+			g.peerSel.ClearSelected()
+			g.mountSel.ClearSelected()
+			g.peerSel.Refresh()
+			g.mountSel.Refresh()
+		})
+		g.setStatus("已断开网络，可重新连接")
+		g.logf("[网络] 已手动断开")
+		g.syncConnectBtn()
+	}()
 }
 
 // refreshPeers: 发现网段内的可发送节点，填入下拉框

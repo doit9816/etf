@@ -1,8 +1,9 @@
 #!/bin/sh
-# 生成 macOS 双击安装包（.pkg）
+# 生成 macOS 双击安装包（.pkg）：装一个标准 .app 到「应用程序」，带图标、可双击启动
 # 用法: sh packaging/make-pkg.sh <payload目录> <输出.pkg> [版本号]
 #   payload 目录需含: etf etf-gui etfnet-core etfnet-cli
-# 产物双击后用系统「安装器」装到 /usr/local/bin，自带 etf-uninstall 卸载入口。
+# 产物双击后用系统「安装器」装到 /Applications/etf 快传.app，
+# 同时在 /usr/local/bin 建命令行快捷入口，自带 etf-uninstall 卸载入口。
 set -eu
 
 if [ "$#" -lt 2 ]; then
@@ -14,6 +15,8 @@ PAYLOAD=$1
 OUT=$2
 VER=${3:-1.0.0}
 IDENT="com.doit9816.etf"
+APPNAME="etf 快传.app"
+HERE=$(cd "$(dirname "$0")" && pwd)
 
 if ! command -v pkgbuild >/dev/null 2>&1; then
   echo "错误: 找不到 pkgbuild（需 macOS + Xcode 命令行工具）" >&2
@@ -22,32 +25,78 @@ fi
 for f in etf etf-gui etfnet-core etfnet-cli; do
   [ -f "$PAYLOAD/$f" ] || { echo "错误: payload 缺少 $f" >&2; exit 1; }
 done
+[ -f "$HERE/etf.icns" ] || { echo "错误: 缺少图标 $HERE/etf.icns" >&2; exit 1; }
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/etf-pkg.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT INT TERM
 
-# 复制 payload 并修正可执行位（pkg 会把权限一起装进去）
-mkdir -p "$WORK/root"
-cp "$PAYLOAD"/etf "$PAYLOAD"/etf-gui "$PAYLOAD"/etfnet-core "$PAYLOAD"/etfnet-cli "$WORK/root/"
-chmod 755 "$WORK/root/"*
+APP="$WORK/root/$APPNAME"
+MACOS="$APP/Contents/MacOS"
+RES="$APP/Contents/Resources"
+mkdir -p "$MACOS" "$RES"
 
-# 安装后脚本：补执行位 + 生成卸载入口
+# 主程序、GUI、网络核心都放进 .app（findBundledBin 从可执行文件同目录找核心）
+cp "$PAYLOAD/etf" "$PAYLOAD/etf-gui" "$PAYLOAD/etfnet-core" "$PAYLOAD/etfnet-cli" "$MACOS/"
+chmod 755 "$MACOS/"*
+
+# 图标
+cp "$HERE/etf.icns" "$RES/etf.icns"
+
+# Info.plist
+cat > "$APP/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleName</key><string>etf 快传</string>
+	<key>CFBundleDisplayName</key><string>etf 快传</string>
+	<key>CFBundleExecutable</key><string>launch</string>
+	<key>CFBundleIdentifier</key><string>$IDENT</string>
+	<key>CFBundleIconFile</key><string>etf.icns</string>
+	<key>CFBundlePackageType</key><string>APPL</string>
+	<key>CFBundleVersion</key><string>$VER</string>
+	<key>CFBundleShortVersionString</key><string>$VER</string>
+	<key>LSMinimumSystemVersion</key><string>10.13</string>
+	<key>NSHighResolutionCapable</key><true/>
+</dict>
+</plist>
+EOF
+
+# 启动器：GUI 需 root 创建虚拟网卡；非 root 时用系统授权弹窗提权，并保留当前用户 HOME
+cat > "$MACOS/launch" <<'LAUNCH'
+#!/bin/sh
+DIR="$(cd "$(dirname "$0")" && pwd)"
+if [ "$(id -u)" -eq 0 ]; then
+  exec "$DIR/etf-gui"
+fi
+H="$HOME"
+exec osascript -e "do shell script \"nohup env HOME='$H' '$DIR/etf-gui' >/dev/null 2>&1 &\" with administrator privileges"
+LAUNCH
+chmod 755 "$MACOS/launch"
+
+# 安装后脚本：命令行入口 + 卸载脚本
 mkdir -p "$WORK/scripts"
 cat > "$WORK/scripts/postinstall" <<EOF
 #!/bin/sh
 set -e
+APP="/Applications/$APPNAME"
+M="\$APP/Contents/MacOS"
 B=/usr/local/bin
-chmod 755 \$B/etf \$B/etf-gui \$B/etfnet-core \$B/etfnet-cli 2>/dev/null || true
-cat > \$B/etf-uninstall <<'UNINSTALL'
+chmod 755 "\$M/launch" "\$M/etf" "\$M/etf-gui" "\$M/etfnet-core" "\$M/etfnet-cli" 2>/dev/null || true
+mkdir -p "\$B"
+for f in etf etf-gui etfnet-core etfnet-cli; do
+  rm -f "\$B/\$f"
+  ln -sf "\$M/\$f" "\$B/\$f"
+done
+cat > "\$B/etf-uninstall" <<'UNINSTALL'
 #!/bin/sh
-rm -f /usr/local/bin/etf /usr/local/bin/etf-gui /usr/local/bin/etfnet-core \\
-      /usr/local/bin/etfnet-cli /usr/local/bin/etf-uninstall
+rm -rf "/Applications/$APPNAME"
+rm -f /usr/local/bin/etf /usr/local/bin/etf-gui /usr/local/bin/etfnet-core /usr/local/bin/etfnet-cli /usr/local/bin/etf-uninstall
 /usr/sbin/pkgutil --forget $IDENT >/dev/null 2>&1 || true
 echo "etf 快传已卸载"
 UNINSTALL
-chmod 755 \$B/etf-uninstall
-echo "etf 快传 安装完成：/usr/local/bin"
-echo "卸载：在终端执行 etf-uninstall"
+chmod 755 "\$B/etf-uninstall"
+echo "etf 快传安装完成：在「应用程序」里双击「etf 快传」图标即可启动"
 exit 0
 EOF
 chmod 755 "$WORK/scripts/postinstall"
@@ -57,7 +106,7 @@ pkgbuild \
   --root "$WORK/root" \
   --identifier "$IDENT" \
   --version "$VER" \
-  --install-location /usr/local/bin \
+  --install-location /Applications \
   --scripts "$WORK/scripts" \
   "$OUT"
 

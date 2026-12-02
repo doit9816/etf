@@ -181,6 +181,7 @@ func getVirtualIP() string {
 var (
 	netEnsureMu     sync.Mutex
 	receiverStartMu sync.Mutex
+	coreProc        *exec.Cmd // 备用核心子进程句柄，供 StopNetwork 断开
 )
 
 // 日志通过 logf 回调输出（可为 nil，等效打印到 stdout）。
@@ -275,6 +276,7 @@ func EnsureNetwork(name, secret string, customNodes []string, top int, staticVIP
 	if err := cmd.Start(); err != nil {
 		return "", fmt.Errorf("启动连接服务失败: %v", err)
 	}
+	coreProc = cmd
 	say("[网络] 连接服务已启动（pid %d）", cmd.Process.Pid)
 
 	say("[网络] 等待网络就绪...")
@@ -286,6 +288,36 @@ func EnsureNetwork(name, secret string, customNodes []string, top int, staticVIP
 		time.Sleep(2 * time.Second)
 	}
 	return "", fmt.Errorf("连接超时，请查看 etf.log（常见原因：需管理员权限 / 账号冲突 / 防火墙拦截）")
+}
+
+// StopNetwork: 断开网络连接，停止进程内组网实例与备用核心子进程。
+// 供界面「连接」按钮在已连接时切到「停止」后调用；可重复调用，内部幂等。
+func StopNetwork(logf func(string)) {
+	say := func(format string, a ...any) {
+		msg := fmt.Sprintf(format, a...)
+		if logf != nil {
+			logf(msg)
+		} else {
+			fmt.Println(msg)
+		}
+	}
+
+	// 1) 进程内 DLL/DYLIB 实例
+	StopDLLInstance()
+
+	// 2) 备用核心子进程
+	if coreProc != nil {
+		if coreProc.Process != nil {
+			say("[网络] 正在停止连接服务（pid %d）…", coreProc.Process.Pid)
+			_ = coreProc.Process.Kill()
+			_, _ = coreProc.Process.Wait()
+		}
+		coreProc = nil
+	}
+
+	// 3) 清空实例名，避免下次连接误删旧实例
+	currentInstName = ""
+	say("[网络] 已断开连接")
 }
 
 // buildInstanceToml: 生成进程内组网用的 TOML 配置

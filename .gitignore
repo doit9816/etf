@@ -1,5 +1,6 @@
 # ---- 编译产物 / 发布包 ----
 /dist/
+/dist-release/
 /build/
 *.exe
 *.exe~

@@ -16,20 +16,23 @@
   ├────────────────────┼─────────────────────────┼──────────────────────┤
   │ Windows 10/11 x64  │ etf-windows-setup.exe   │ 装完自动启动；以后   │
   │                    │                         │ 从开始菜单「etf快传」│
-  │ macOS Apple Silicon│ etf-darwin-arm64.pkg    │ 终端运行 etf-gui，   │
-  │ macOS Intel        │ etf-darwin-amd64.pkg    │ 或菜单栏图标点开     │
+  │ macOS Apple Silicon│ etf-darwin-arm64.pkg    │ 「应用程序」里双击   │
+  │ macOS Intel        │ etf-darwin-amd64.pkg    │ 「etf 快传」图标启动 │
   │ Ubuntu/Debian x64  │ etf-linux-amd64_*.deb   │ 应用菜单「etf 快传」 │
   │ Ubuntu/Debian ARM  │ etf-linux-arm64_*.deb   │ 或终端 sudo etf-gui  │
   │ Fedora/RHEL x64    │ etf-linux-amd64-*.rpm   │ 同上                 │
   │ Fedora/RHEL ARM    │ etf-linux-arm64-*.rpm   │ 同上                 │
   └────────────────────┴─────────────────────────┴──────────────────────┘
 
-  ※ .pkg / .deb / .rpm 安装位置为 /usr/local/bin，自带网络核心
-    （etfnet-core）和图形界面（etf-gui），装完即全功能可用。
+  ※ macOS 的 .pkg 会把「etf 快传.app」装进「应用程序」文件夹，带图标，
+    双击即启动（首次会弹系统授权框，输入开机密码允许即可——组网需管理员
+    权限创建虚拟网卡）；命令行 etf/etf-gui 在 /usr/local/bin 也可用。
+  ※ .deb / .rpm 安装到 /usr/local/bin，自带网络核心（etfnet-core）和
+    图形界面（etf-gui），装完即全功能可用。
   ※ Linux 版说明：截屏贴图暂未实现（点该 Tab 会提示暂不支持），
     文件互传与磁盘共享功能完整可用。
-  ※ 卸载：macOS / Linux 终端执行 etf-uninstall；
-    Windows 在「设置 → 应用 → 安装的应用」里卸载。
+  ※ 卸载：macOS / Linux 终端执行 etf-uninstall（macOS 会同时删除
+    「应用程序/etf 快传.app」）；Windows 在「设置 → 应用 → 安装的应用」里卸载。
   ※ macOS 若双击 .pkg 提示「来自未知开发者」：按住 Control 点安装包
     →「打开」→ 确认；这是未签名应用的正常提示，不影响使用。
 
@@ -141,7 +144,8 @@
   ── macOS 版截屏贴图（第三个标签页，功能与 Windows 版对齐）──
 
   · 先授权：系统设置 → 隐私与安全性 → 屏幕录制 → 勾选/添加
-    etf 快传（/usr/local/bin/etf-gui），然后重新启动程序。
+    etf 快传（「应用程序/etf 快传.app」或 /usr/local/bin/etf-gui），
+    然后重新启动程序。
     没授权时只能截到桌面壁纸，程序会弹窗提示并可直接跳到设置页。
   · 截屏：Alt+Shift+A（或点「截屏」）→ 系统原生框选（Esc 取消，
     空格切换成窗口选择）→ 标注编辑器，工具同 Windows 版：

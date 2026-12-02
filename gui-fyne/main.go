@@ -138,6 +138,22 @@ func (g *fyneGUI) setBar(v float64)   { g.ui(func() { g.bar.SetValue(v) }) }
 func (g *fyneGUI) recvDir() string    { return g.saveLE.Text }
 
 func main() {
+	// 单实例检测：重复启动直接提示并退出，避免多个实例抢 9321/9323 端口
+	// 导致「程序正忙」「地址已被占用」刷屏（本进程存活期间哨兵端口独占）
+	release := acquireSingleInstance()
+	if release == nil {
+		a := app.New()
+		w := a.NewWindow("etf 快传")
+		w.SetContent(widget.NewLabel("etf 快传已经在运行。\n请切换到已打开的窗口；若已缩到菜单栏，点菜单栏图标还原。"))
+		w.Resize(fyne.NewSize(420, 110))
+		w.SetOnClosed(func() { a.Quit() })
+		w.Show()
+		go func() { time.Sleep(4 * time.Second); a.Quit() }()
+		w.ShowAndRun()
+		return
+	}
+	defer release()
+
 	if os.Geteuid() != 0 && os.Getuid() != 0 && os.Getenv("etf_skip_root_hint") == "" {
 		// 非 root 也能启动，但组网需要 root 创建虚拟网卡
 		fmt.Println("提示: 建议用 sudo 运行以获得组网能力")
@@ -317,8 +333,10 @@ func (g *fyneGUI) validateSoft() (name string, ok bool) {
 
 // ensureNet: 确保已组网（只组一次），并顺带开启接收监听
 func (g *fyneGUI) ensureNet(name string) error {
+	// 用 localVIP 判是否已连接（而非 receiver）：接收端口被占时 receiver 可能为 nil，
+	// 若据此判未连接会反复重跑组网、刷屏「已连接/端口占用」日志
 	g.mu.Lock()
-	already := g.receiver != nil
+	already := g.localVIP != ""
 	g.mu.Unlock()
 	if already {
 		return nil

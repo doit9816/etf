@@ -431,8 +431,10 @@ func (g *etfGUI) validate() (name, secret, target string, ok bool) {
 
 // ensureNet: 确保已组网（只组一次），并顺带开启接收监听
 func (g *etfGUI) ensureNet(name, secret string) error {
+	// 用 localVIP 判是否已连接（而非 receiver）：接收端口被占时 receiver 可能为 nil，
+	// 若据此判未连接会反复重跑组网、刷屏「已连接/端口占用」日志
 	g.mu.Lock()
-	already := g.receiver != nil
+	already := g.localVIP != ""
 	g.mu.Unlock()
 	if already {
 		return nil

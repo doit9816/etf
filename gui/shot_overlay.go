@@ -147,12 +147,13 @@ func (o *overlayState) finish() {
 	buf := make([]byte, rw*rh*4)
 	cbmp := win.CreateCompatibleBitmap(o.memDC, int32(rw), int32(rh))
 	old := win.SelectObject(cDC, win.HGDIOBJ(cbmp))
-	win.BitBlt(cDC, 0, 0, int32(rw), int32(rh), o.memDC, l, t, win.SRCCOPY)
+	// 选区是屏幕绝对坐标，memDC 从虚拟屏原点(vx,vy)抓的，必须换算成相对坐标
+	win.BitBlt(cDC, 0, 0, int32(rw), int32(rh), o.memDC, l-o.vx, t-o.vy, win.SRCCOPY)
 	win.GetDIBits(cDC, cbmp, 0, uint32(rh), &buf[0], &info, win.DIB_RGB_COLORS)
 	win.SelectObject(cDC, old)
 	win.DeleteObject(win.HGDIOBJ(cbmp))
 	win.DeleteDC(cDC)
-	o.res = &shotSel{bgra: buf, w: int(rw), h: int(rh)}
+	o.res = &shotSel{bgra: buf, w: int(rw), h: int(rh), sx: l, sy: t, hasPos: true}
 	o.ok = true
 }
 

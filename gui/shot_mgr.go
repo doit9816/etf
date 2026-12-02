@@ -57,8 +57,10 @@ type hotApplyReq struct {
 
 // shotSel: 截图结果
 type shotSel struct {
-	bgra []byte
-	w, h int
+	bgra   []byte
+	w, h   int
+	sx, sy int32 // 选区在屏幕上的绝对左上角，标注窗口据此贴近选区定位
+	hasPos bool   // sx/sy 是否有效（副屏原点可能为负/零，不能用 0 判断）
 }
 
 // shotMgr: 模块管理器（全局单例 gShot）

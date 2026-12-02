@@ -71,6 +71,8 @@ type markEditor struct {
 	winW, winH   int32
 	imgOffX      int32
 	barH         int32
+	selX, selY   int32 // 选区屏幕绝对位置，用于标注窗口贴近截图定位
+	hasSel       bool  // 选区坐标是否有效
 
 	tool       int
 	colorIndex int
@@ -116,6 +118,10 @@ func (m *shotMgr) runMarkEditor(src *shotSel, copyAfter bool) ([]byte, int, int,
 	win.RegisterClassEx(&wc)
 
 	ed := &markEditor{m: m, w: src.w, h: src.h, tool: mkPen, colorIndex: 0, barH: 76}
+	if src.hasPos {
+		ed.selX, ed.selY = src.sx, src.sy
+		ed.hasSel = true
+	}
 
 	// 缩放：图片过大时缩进屏幕
 	vx := win.GetSystemMetrics(win.SM_XVIRTUALSCREEN)
@@ -177,10 +183,43 @@ func (m *shotMgr) runMarkEditor(src *shotSel, copyAfter bool) ([]byte, int, int,
 
 	ed.layoutButtons()
 
-	x := vx + (vw-ed.winW)/2
-	y := vy + (vh-ed.winH)/2
+	// 定位：贴近选区（Snipaste 同款），优先放右侧→下方→左侧，
+	// 都不够再退回虚拟屏居中。最后夹在虚拟屏范围内，避免整窗跑出屏幕。
+	gap := int32(12)
+	selRight := ed.selX + int32(ed.w)
+	selBottom := ed.selY + int32(ed.h)
+	x := selRight + gap // 选区右侧
+	y := ed.selY
+	if x+ed.winW > vx+vw {
+		// 右侧放不下：试正下方（对齐选区左边）
+		x = ed.selX
+		y = selBottom + gap
+		if y+ed.winH > vy+vh {
+			// 下方也放不下：放选区左侧
+			x = ed.selX - ed.winW - gap
+			y = ed.selY
+			if x < vx {
+				x = vx + (vw-ed.winW)/2 // 实在不行才居中
+				y = vy + (vh-ed.winH)/2
+			}
+		}
+	}
+	if !ed.hasSel {
+		// 没有选区坐标（兼容旧调用）：居中
+		x = vx + (vw-ed.winW)/2
+		y = vy + (vh-ed.winH)/2
+	}
+	if x < vx {
+		x = vx
+	}
 	if y < vy {
 		y = vy
+	}
+	if x+ed.winW > vx+vw {
+		x = vx + vw - ed.winW
+	}
+	if y+ed.winH > vy+vh {
+		y = vy + vh - ed.winH
 	}
 	hwnd := win.CreateWindowEx(hfWS_EX_TOPMOST|hfWS_EX_TOOLWINDOW, cn, cn,
 		hfWS_POPUP, x, y, ed.winW, ed.winH, 0, 0, hInst, nil)

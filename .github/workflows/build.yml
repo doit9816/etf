@@ -47,7 +47,8 @@ jobs:
         shell: pwsh
         run: |
           $env:GOOS = "windows"; $env:GOARCH = "amd64"; $env:CGO_ENABLED = "0"
-          go build -trimpath -ldflags "-s -w -H windowsgui" -o etf-gui.exe ./gui
+          $ver = "$env:GITHUB_REF_NAME" -replace '^v',''
+          go build -trimpath -ldflags "-s -w -H windowsgui -X core.AppVersion=$ver" -o etf-gui.exe ./gui
           if ($LASTEXITCODE -ne 0) { throw "GUI 编译失败" }
           go build -trimpath -ldflags "-s -w" -o etf.exe .
           if ($LASTEXITCODE -ne 0) { throw "CLI 编译失败" }
@@ -116,8 +117,10 @@ jobs:
         run: |
           set -euo pipefail
           export GOOS=darwin GOARCH=${{ matrix.arch }} CGO_ENABLED=1
+          VER="${GITHUB_REF_NAME#v}"
+          case "$GITHUB_REF_NAME" in v*) ;; *) VER="0.0.0-dev" ;; esac
           go build -trimpath -ldflags "-s -w" -o etf .
-          go build -trimpath -ldflags "-s -w" -o etf-gui ./gui-fyne
+          go build -trimpath -ldflags "-s -w -X core.AppVersion=$VER" -o etf-gui ./gui-fyne
           file etf etf-gui
 
       - name: 取网络内核（EasyTier ${{ env.EASYTIER_VERSION }}）
@@ -188,8 +191,10 @@ jobs:
         run: |
           set -euo pipefail
           export GOOS=linux GOARCH=${{ matrix.arch }}
+          VER="${GITHUB_REF_NAME#v}"
+          case "$GITHUB_REF_NAME" in v*) ;; *) VER="0.0.0-dev" ;; esac
           CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o etf .
-          CGO_ENABLED=1 go build -trimpath -ldflags "-s -w" -o etf-gui ./gui-fyne
+          CGO_ENABLED=1 go build -trimpath -ldflags "-s -w -X core.AppVersion=$VER" -o etf-gui ./gui-fyne
           file etf etf-gui
 
       - name: 取网络内核（EasyTier ${{ env.EASYTIER_VERSION }}）

@@ -176,6 +176,7 @@ func main() {
 	w := a.NewWindow("etf 快传 - 文件互传工具")
 	w.Resize(fyne.NewSize(620, 640))
 	g.w = w
+	setupUpdateMenu(w, g)
 	g.sm = newShotMgr(g, cfg)
 
 	g.statusLB = widget.NewLabel("就绪。填好文件接收码 → 点「连接」→ 拖文件即发。")

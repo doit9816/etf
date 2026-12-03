@@ -202,6 +202,9 @@ func main() {
 		MinSize:  Size{Width: 540, Height: 550},
 		Size:     Size{Width: 580, Height: 640},
 		Layout:   VBox{Margins: Margins{Left: 14, Top: 10, Right: 14, Bottom: 10}, Spacing: 6},
+		MenuItems: []MenuItem{
+			Action{Text: "检查更新", OnTriggered: g.onCheckUpdate},
+		},
 		Children: []Widget{
 			// 全局：文件接收码（两个功能共用）+ 一键连接
 			Composite{
@@ -398,6 +401,9 @@ func main() {
 			}
 		}()
 	}
+
+	// 启动静默检测新版本（菜单「检查更新」手动升级）
+	setupUpdate(g)
 
 	g.mw.Run()
 

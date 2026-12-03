@@ -6,6 +6,7 @@ package main
 
 import (
 	"syscall"
+	"time"
 	"unsafe"
 
 	"github.com/lxn/win"
@@ -39,6 +40,58 @@ type overlayState struct {
 }
 
 var overlayWndProcPtr uintptr
+
+var (
+	libDwmapiOverlay = syscall.NewLazyDLL("dwmapi.dll")
+	procDwmFlush     = libDwmapiOverlay.NewProc("DwmFlush")
+)
+
+// dwmFlush: 等待 DWM 完成当前帧合成。热键触发瞬间抓屏，若 DWM 尚未合成
+// 完（硬件加速窗口/动画/刚切换窗口），GetDC(0) 可能返回黑帧或旧帧。
+// 抓屏前 flush 一次可显著降低偶发全黑。
+func dwmFlush() {
+	if procDwmFlush.Find() == nil {
+		procDwmFlush.Call()
+	}
+}
+
+// grabScreenStable: 抓屏 + 黑帧检测重试。若这次抓到的几乎是纯黑（DWM 黑帧），
+// 稍等后 flush 再抓，最多重试 2 次，避免偶发全黑图进入标注编辑器。
+// 只对"几乎全黑"兜底，正常深色背景（有内容）不会被误判。
+func grabScreenStable(memDC win.HDC, vx, vy, vw, vh int32) {
+	for i := 0; i < 3; i++ {
+		if i > 0 {
+			dwmFlush()
+			time.Sleep(60 * time.Millisecond)
+		}
+		grabVirtualScreen(memDC, vx, vy, vw, vh)
+		if !isNearlyBlack(memDC, vw, vh) {
+			return
+		}
+	}
+}
+
+// isNearlyBlack: 网格抽样位图，非黑像素占比低于 0.5% 视为黑帧。
+func isNearlyBlack(dc win.HDC, w, h int32) bool {
+	if w <= 0 || h <= 0 {
+		return false
+	}
+	const stepX, stepY = 32, 32
+	nonBlack, total := 0, 0
+	for y := int32(0); y < h; y += stepY {
+		for x := int32(0); x < w; x += stepX {
+			c := win.GetPixel(dc, x, y)
+			total++
+			if c&0xFFFFFF != 0 { // 任意 RGB 通道非 0
+				nonBlack++
+			}
+		}
+	}
+	if total == 0 {
+		return false
+	}
+	return float64(nonBlack)/float64(total) < 0.005
+}
 
 // runOverlay: 抓屏、显示选区窗口并进入模态循环，返回截图结果（热键线程内调用）
 func (m *shotMgr) runOverlay() (*shotSel, bool) {
@@ -76,7 +129,9 @@ func (m *shotMgr) runOverlay() (*shotSel, bool) {
 	o.memDC = win.CreateCompatibleDC(screenDC)
 	o.memBmp = win.CreateCompatibleBitmap(screenDC, vw, vh)
 	o.oldBmp = win.SelectObject(o.memDC, win.HGDIOBJ(o.memBmp))
-	grabVirtualScreen(o.memDC, vx, vy, vw, vh)
+	// 稳定抓屏：先 flush DWM，抓后黑帧检测+重试，避免偶发全黑
+	dwmFlush()
+	grabScreenStable(o.memDC, vx, vy, vw, vh)
 
 	// 预渲染暗化背景到 dimDC：原图 + 一次暗化。之后每帧只 BitBlt 它，
 	// 避免 WM_PAINT 里反复 CreateDIBSection + 全屏 AlphaBlend 导致拖动闪烁。

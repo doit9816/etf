@@ -244,8 +244,32 @@ func sortPeers(p []PeerInfo) {
 	sort.Slice(p, func(a, b int) bool { return p[a].IP < p[b].IP })
 }
 
+// isLocalIP: 判断 IP 是否属于本机任一网卡（含所有虚拟网卡）。
+// 本机可能同时存在多个 etf/easytier 虚拟网卡，各自拿到不同虚拟 IP；
+// 若候选 IP 是本机地址，连它必然命中本机的 0.0.0.0 监听（即自己），需排除。
+func isLocalIP(cand string) bool {
+	target := net.ParseIP(cand)
+	if target == nil {
+		return false
+	}
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return false
+	}
+	for _, a := range addrs {
+		if ipnet, ok := a.(*net.IPNet); ok && ipnet.IP.Equal(target) {
+			return true
+		}
+	}
+	return false
+}
+
 // probeDiscoverHandshake: 对单个候选节点做发现握手，确认 etf receive 在运行
 func probeDiscoverHandshake(cand, port string) (PeerInfo, bool) {
+	// 候选是本机的某个虚拟 IP → 连它只会命中自己，直接跳过
+	if isLocalIP(cand) {
+		return PeerInfo{}, false
+	}
 	conn, err := net.DialTimeout("tcp", net.JoinHostPort(cand, port), 3*time.Second)
 	if err != nil {
 		return PeerInfo{}, false
@@ -275,6 +299,13 @@ func probeDiscoverHandshake(cand, port string) (PeerInfo, bool) {
 	}
 	var rep discoverReply
 	if json.Unmarshal(rb, &rep) != nil {
+		return PeerInfo{}, false
+	}
+	// 排除「自己」：本机可能有多个虚拟网卡（如另装了 EasyTier GUI 占用了 .1），
+	// 或本机监听 0.0.0.0:port 导致连某个虚拟 IP 时命中自己。此时握手应答的主机名
+	// 就是本机名，必须剔除，否则设备列表里会显示自己（IP 却是对端的，造成困惑）。
+	selfHost, _ := os.Hostname()
+	if rep.Host != "" && CleanHostname(rep.Host) == CleanHostname(selfHost) {
 		return PeerInfo{}, false
 	}
 	return PeerInfo{IP: cand, Host: rep.Host, Port: rep.Port}, true

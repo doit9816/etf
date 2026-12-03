@@ -103,6 +103,8 @@ type etfGUI struct {
 	shareBtn     *walk.PushButton
 	mountCB      *walk.ComboBox
 	mountDriveLE *walk.LineEdit
+	mountBtn     *walk.PushButton
+	unmountBtn   *walk.PushButton
 	shareSrv     *core.ShareServer
 
 	// 截屏贴图
@@ -323,8 +325,8 @@ func main() {
 											Layout: HBox{Margins: Margins{}, Spacing: 6},
 											Children: []Widget{
 												LineEdit{AssignTo: &g.mountDriveLE, CueBanner: "Z", Text: cfg.MountDrive, MinSize: Size{Width: 40}, MaxSize: Size{Width: 40}},
-												PushButton{Text: "挂载", OnClicked: g.onMount},
-												PushButton{Text: "卸载", OnClicked: g.onUnmount},
+												PushButton{AssignTo: &g.mountBtn, Text: "挂载", OnClicked: g.onMount},
+												PushButton{AssignTo: &g.unmountBtn, Text: "卸载", OnClicked: g.onUnmount},
 											},
 										},
 									},
@@ -405,6 +407,9 @@ func main() {
 
 	// 启动静默检测新版本（菜单「检查更新」手动升级）
 	setupUpdate(g)
+
+	// 按盘符实际挂载状态，只显示「挂载」或「卸载」其中一个按钮
+	go g.syncMountBtns()
 
 	g.mw.Run()
 
@@ -904,6 +909,29 @@ func (g *etfGUI) mountDrive() string {
 	return "Z"
 }
 
+// setMountBtns: 按挂载状态只显示一个按钮：已挂载→「卸载」，未挂载→「挂载」。
+// 需在 UI 线程调用（或包在 Synchronize 内）。
+func (g *etfGUI) setMountBtns(mounted bool) {
+	if g.mountBtn != nil {
+		g.mountBtn.SetVisible(!mounted)
+	}
+	if g.unmountBtn != nil {
+		g.unmountBtn.SetVisible(mounted)
+	}
+}
+
+// syncMountBtns: 后台检测盘符是否已挂载，再切到对应按钮。
+// 控件读取在 UI 线程完成；本方法自身可在任意线程调用，不阻塞调用方。
+func (g *etfGUI) syncMountBtns() {
+	driveCh := make(chan string, 1)
+	g.mw.Synchronize(func() { driveCh <- g.mountDrive() })
+	go func() {
+		drive := <-driveCh
+		mounted := core.IsMounted(drive)
+		g.mw.Synchronize(func() { g.setMountBtns(mounted) })
+	}()
+}
+
 // currentCfg: 汇总界面上所有配置项，避免各处只写局部字段而覆盖丢失其他项
 func (g *etfGUI) currentCfg() guiConfig {
 	c := guiConfig{Secret: core.DefaultSecret}
@@ -1075,6 +1103,7 @@ func (g *etfGUI) onMount() {
 		g.logf("[挂载] %s", res)
 		setDavNiceName(ip, g.sharePort(), g.logf)
 		g.setStatus(res)
+		g.mw.Synchronize(func() { g.setMountBtns(true) })
 	}()
 }
 
@@ -1108,5 +1137,6 @@ func (g *etfGUI) onUnmount() {
 		}
 		g.logf("[卸载] %s", res)
 		g.setStatus(res)
+		g.mw.Synchronize(func() { g.setMountBtns(false) })
 	}()
 }

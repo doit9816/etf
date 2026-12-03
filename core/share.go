@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 
 	"golang.org/x/net/webdav"
 )
@@ -131,9 +132,19 @@ func MountRemote(hostPort, password, drive string, logf func(string, ...any)) (s
 	case "windows":
 		ensureWebClient(say)
 		drive = stringsMapDrive(drive)
+		// 先清掉同盘符的旧映射，避免残留连接导致 ERROR_ACCESS_DENIED / 多个连接
+		_, _ = runCmd("net", "use", drive+":", "/delete", "/y")
 		out, err := runCmd("net", "use", drive+":", httpURL, "/user:etf", password, "/persistent:no")
 		if err != nil {
-			return "", fmt.Errorf("%v: %s", err, tailLine(out))
+			detail := tailLine(out)
+			if detail == "" {
+				detail = out
+			}
+			// error 5 = 拒绝访问，常见于 WebDAV HTTP Basic 未放开 / 凭据残留
+			if strings.Contains(err.Error(), "status 5") && detail == "" {
+				detail = "拒绝访问：请确认已以管理员身份运行本程序（需放开 WebDAV 认证），并确认对方共享已开启"
+			}
+			return "", fmt.Errorf("%v: %s", err, detail)
 		}
 		return fmt.Sprintf("已挂载 %s ← %s", drive+":", httpURL), nil
 	case "darwin":
@@ -182,6 +193,36 @@ func UnmountRemote(drive string, logf func(string, ...any)) (string, error) {
 		return mp + " 已卸载", nil
 	default:
 		return "", fmt.Errorf("请手动 umount")
+	}
+}
+
+// IsMounted: 检测当前是否已有共享磁盘挂载（GUI 用它决定显示「挂载」还是「卸载」）。
+// windows 查 net use 中盘符是否已连接；darwin 查是否存在 WebDAV 卷。
+func IsMounted(drive string) bool {
+	switch runtime.GOOS {
+	case "windows":
+		drive = stringsMapDrive(drive)
+		out, err := runCmd("net", "use")
+		if err != nil {
+			return false
+		}
+		for _, line := range strings.Split(out, "\n") {
+			f := strings.Fields(line)
+			// 已连接的行首列形如 "Z:"（本地盘符），"OK"/"已连接" 表示状态正常
+			if len(f) >= 1 && strings.EqualFold(strings.TrimSuffix(f[0], ":"), drive) {
+				// 排除表头/断开记录：行内出现 "Disconnected"/"断开" 视为未挂载
+				if strings.Contains(line, "Disconnected") || strings.Contains(line, "断开") {
+					continue
+				}
+				return true
+			}
+		}
+		return false
+	case "darwin":
+		mp, _ := findWebdavMount()
+		return mp != ""
+	default:
+		return false
 	}
 }
 

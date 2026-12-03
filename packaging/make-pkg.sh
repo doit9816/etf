@@ -92,6 +92,13 @@ osascript -e "do shell script \"nohup env HOME='$H' '$DIR/etf-gui' >>'$LOG' 2>&1
 LAUNCH
 chmod 755 "$MACOS/launch"
 
+# ad-hoc 代码签名：macOS 15 要求 app 有有效代码身份，否则「屏幕录制」等
+# TCC 权限请求会被系统静默忽略——不弹授权框、应用也不进系统设置列表。
+# 无 Apple Developer 证书时 ad-hop(-s -) 是唯一选择，权限需用户手动授权一次。
+if command -v codesign >/dev/null 2>&1; then
+  codesign --force --deep --sign - "$APP" 2>/dev/null || echo "警告: ad-hoc 签名失败，权限弹窗可能不出现"
+fi
+
 # 安装后脚本：命令行入口 + 卸载脚本
 mkdir -p "$WORK/scripts"
 cat > "$WORK/scripts/postinstall" <<EOF

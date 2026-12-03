@@ -403,9 +403,11 @@ func (s *shotMgr) ensureScreenPermission() bool {
 	}
 	platformRequestScreenPermission()
 	dialog.ShowConfirm("需要「屏幕录制」权限",
-		"macOS 只允许授权过的程序截取其它窗口。\n\n"+
-			"请在「系统设置 → 隐私与安全性 → 屏幕录制」里勾选并添加 etf 快传（/usr/local/bin/etf-gui），"+
-			"然后重新启动本程序。\n\n现在打开设置面板？",
+		"macOS 不允许程序自动开启此权限，必须由您手动允许一次（所有软件都一样）：\n\n"+
+			"1. 若刚弹出系统授权框，点「允许」即可；\n"+
+			"2. 若没弹框，点击下方「打开设置」，在「屏幕录制」里找到「etf 快传」并打开开关；\n"+
+			"3. 若列表里没有「etf 快传」，点「+」，从「应用程序」里选择「etf 快传.app」添加。\n\n"+
+			"授权后回到本程序重新截屏即可，一般无需重启。现在打开设置面板？",
 		func(ok bool) {
 			if ok {
 				exec.Command("open", "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture").Start()

@@ -94,6 +94,30 @@ func renameWebDAVMount(name string, say func(string, ...any)) {
 	logf("[挂载] 卷已改名: %s → %s", filepath.Base(old), name)
 }
 
+// ensureDesktopMountVisible: macOS 默认不在桌面显示网络服务器/WebDAV 卷
+// （ShowMountedServersOnDesktop 未设置时 Finder 桌面看不到挂载盘），
+// 用户容易误以为挂载失败。这里开启该偏好并刷新 Finder，使卷立即可见。
+// 幂等：已开启则不重复操作。失败不致命，只记日志。
+func ensureDesktopMountVisible(say func(string, ...any)) {
+	logf := func(f string, a ...any) {
+		if say != nil {
+			say(f, a...)
+		}
+	}
+	if out, err := runCmd("defaults", "read", "com.apple.finder", "ShowMountedServersOnDesktop"); err == nil && out == "1" {
+		return
+	}
+	if out, err := runCmd("defaults", "write", "com.apple.finder", "ShowMountedServersOnDesktop", "-bool", "true"); err != nil {
+		logf("[挂载] 开启桌面显示网络盘失败: %s", tailLine(out))
+		return
+	}
+	if out, err := runCmd("killall", "Finder"); err != nil {
+		logf("[挂载] Finder 刷新失败（挂载仍成功，注销重登后生效）: %s", tailLine(out))
+		return
+	}
+	logf("[挂载] 已开启「桌面显示网络磁盘」并刷新 Finder")
+}
+
 // findWebdavMount: 查找本机第一个 WebDAV 挂载点（darwin 卸载用）
 func findWebdavMount() (string, error) {
 	all := findAllWebdavMounts()

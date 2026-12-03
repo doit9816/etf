@@ -151,6 +151,9 @@ func MountRemote(hostPort, password, drive string, logf func(string, ...any)) (s
 		}
 		// macOS 默认用 IP 作卷名，改成可读名称（失败只记日志，不影响挂载）
 		renameWebDAVMount("etf 快传", say)
+		// macOS 默认不在桌面显示网络服务器卷，用户会误以为没挂上；
+		// 开启后桌面立即可见「etf 快传」磁盘图标
+		ensureDesktopMountVisible(say)
 		return fmt.Sprintf("已挂载 /Volumes/etf 快传 ← %s（Finder 侧边栏可见）", httpURL), nil
 	default:
 		return "", fmt.Errorf("当前系统请手动挂载: mkdir /mnt/etf && mount -t davfs %s /mnt/etf", httpURL)

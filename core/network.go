@@ -247,6 +247,23 @@ func EnsureNetwork(name, secret string, customNodes []string, top int, staticVIP
 	}
 	say("[网络] 已选用 %d 条线路（延迟: %s）", len(picked), strings.Join(best[:minInt(len(best), 3)], ", "))
 
+	// macOS 非 root：GUI 必须以登录用户身份运行——TCC 权限（屏幕录制、读取
+	// 受保护目录、Finder 显示）都按登录用户计算，root 进程会被系统静默拒绝，
+	// 表现为录屏黑屏、共享目录读不到（PROPFIND 空响应、对端挂载报「找不到
+	// 网络路径」）、挂载卷不进侧边栏。创建虚拟网卡需要 root，因此弹一次系统
+	// 授权，由 root 常驻组网核心（launchd 托管），GUI 轮询等待就绪后直接复用。
+	if runtime.GOOS == "darwin" && os.Geteuid() != 0 {
+		if _, err := exec.LookPath(easytierCoreBin()); err != nil {
+			return "", fmt.Errorf("未找到核心组件 etfnet-core，请确认程序文件完整")
+		}
+		vip, err := spawnPrivilegedCore(name, secret, picked, say)
+		if err != nil {
+			return "", err
+		}
+		say("[网络] 连接成功，本机地址: %s", vip)
+		return vip, nil
+	}
+
 	// 方式一：easytier_ffi.dll 进程内组网（优先）
 	if err := loadFfi(); err == nil {
 		vip, err := startViaDLL(name, secret, picked, staticVIP)
@@ -315,7 +332,16 @@ func StopNetwork(logf func(string)) {
 		coreProc = nil
 	}
 
-	// 3) 清空实例名，避免下次连接误删旧实例
+	// 3) launchd 托管的常驻核心（macOS 非 root 场景）：普通权限无法移除 root
+	//    服务，静默尝试一次，核心仍在则如实提示（常驻不影响下次直接复用）
+	if runtime.GOOS == "darwin" && os.Geteuid() != 0 {
+		_, _ = runCmd("launchctl", "remove", "com.doit9816.etf.core")
+		if easytierRunning() {
+			say("[网络] 组网核心由系统托管仍常驻（普通权限无法停止），不影响下次连接")
+		}
+	}
+
+	// 4) 清空实例名，避免下次连接误删旧实例
 	currentInstName = ""
 	say("[网络] 已断开连接")
 }
@@ -350,6 +376,53 @@ func buildInstanceToml(name, secret string, peers []string, vip string) string {
 
 // currentInstName: 当前进程内实例名（供 stopViaDLL 使用）
 var currentInstName string
+
+// spawnPrivilegedCore: macOS 非 root 场景下，弹一次系统授权，由 root 用
+// launchctl 托管常驻 etfnet-core（创建虚拟网卡需要 root），GUI 轮询等待
+// 核心就绪（etfnet-cli 查到 Virtual IP）后返回虚拟 IP。
+// helper 走 /tmp + launchctl submit：osascript 的提权 shell 退出会杀掉它
+// 创建的整个进程组，nohup 会报 "can't detach from console"，launchd 托管
+// 可脱离该进程组稳定常驻（此前 GUI 冷启动已验证）。
+func spawnPrivilegedCore(name, secret string, picked []string, say func(string, ...any)) (string, error) {
+	coreBin := easytierCoreBin()
+	helper := filepath.Join(os.TempDir(), "etf-core-helper.sh")
+	var b strings.Builder
+	b.WriteString("#!/bin/sh\n")
+	b.WriteString("launchctl remove com.doit9816.etf.core 2>/dev/null || true\n")
+	args := []string{"launchctl", "submit", "-l", "com.doit9816.etf.core", "--",
+		shquote(coreBin), "-d",
+		"--network-name", shquote(name),
+		"--network-secret", shquote(secret)}
+	for _, p := range picked {
+		args = append(args, "-p", shquote(p))
+	}
+	// 核心日志落 /tmp（root 进程写用户目录会留下 root 属主文件）
+	b.WriteString(strings.Join(args, " ") + " >/tmp/etfnet-core.log 2>&1\n")
+	if err := os.WriteFile(helper, []byte(b.String()), 0755); err != nil {
+		return "", fmt.Errorf("写入授权脚本失败: %v", err)
+	}
+	defer os.Remove(helper)
+
+	say("[网络] 创建虚拟网卡需要管理员权限，请在弹窗中输入密码（仅此一次）…")
+	out, err := runCmd("osascript", "-e",
+		fmt.Sprintf("do shell script %s with administrator privileges", shquote(helper)))
+	if err != nil {
+		return "", fmt.Errorf("未获授权，无法创建虚拟网卡: %s", tailLine(out))
+	}
+	say("[网络] 连接服务已交由系统托管启动，等待网络就绪…")
+	for i := 0; i < 45; i++ {
+		if vip := getVirtualIP(); vip != "" {
+			return vip, nil
+		}
+		time.Sleep(2 * time.Second)
+	}
+	return "", fmt.Errorf("连接超时（核心已启动但未就绪），请稍后重试；详情见 /tmp/etfnet-core.log")
+}
+
+// shquote: POSIX 单引号转义，防网络名/秘钥/节点里的空格与特殊字符截断命令
+func shquote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
 
 // minInt: 取较小值
 func minInt(a, b int) int {

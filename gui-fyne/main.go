@@ -155,10 +155,8 @@ func main() {
 	}
 	defer release()
 
-	if os.Geteuid() != 0 && os.Getuid() != 0 && os.Getenv("etf_skip_root_hint") == "" {
-		// 非 root 也能启动，但组网需要 root 创建虚拟网卡
-		fmt.Println("提示: 建议用 sudo 运行以获得组网能力")
-	}
+	// 非 root 是正常路径：GUI 以登录用户身份运行（TCC 权限正常的前提），
+	// 创建虚拟网卡需要 root 时会由组网流程弹一次系统授权，无需 sudo
 
 	g := &fyneGUI{}
 	cfg := loadCfg()

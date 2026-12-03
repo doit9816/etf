@@ -43,6 +43,20 @@ func StartShare(vip, port, dir, password string, readonly bool, logf func(string
 	if st, err := os.Stat(abs); err != nil || !st.IsDir() {
 		return nil, fmt.Errorf("共享目录不存在或不是目录: %s", abs)
 	}
+	// 预检目录可读：macOS 上进程无磁盘权限（TCC/完全磁盘访问拦截）时目录
+	// 遍历会失败，WebDAV 对 PROPFIND 只能返回空响应，对端挂载报「找不到
+	// 网络路径」且完全无从排查。启动时就发现并给出明确指引。
+	if f, err := os.Open(abs); err == nil {
+		_, rdErr := f.Readdirnames(1)
+		f.Close()
+		if rdErr != nil {
+			hint := "请检查该目录的读取权限"
+			if runtime.GOOS == "darwin" {
+				hint = "本程序没有读取该目录的系统权限（macOS 安全机制）。建议：把共享目录改为 /Users/Shared，或在 系统设置→隐私与安全性→文件与文件夹/完全磁盘访问 中允许本程序"
+			}
+			return nil, fmt.Errorf("共享目录无法读取: %s（%s）", abs, hint)
+		}
+	}
 	if password == "" {
 		password = DefaultSecret
 	}

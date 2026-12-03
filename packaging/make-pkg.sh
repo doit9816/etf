@@ -63,45 +63,24 @@ cat > "$APP/Contents/Info.plist" <<EOF
 EOF
 
 # 启动器：
-#  - 若网络核心已在运行（etfnet-cli node 能查到 VIP）→ 普通用户直接启动 GUI，
-#    无需 root、不弹密码框（组网核心已常驻，GUI 只是复用）。
-#  - 若核心未运行（冷启动/重启后首次）→ 才用系统授权弹窗提权启动 GUI，
-#    由 GUI 首次组网创建虚拟网卡（这一步才需要管理员密码）。
-#  - 已是 root 时直接启动。
+#  - GUI 一律以当前登录用户身份运行。macOS 的 TCC 权限（屏幕录制、读取受
+#    保护目录、Finder 侧边栏显示）都按登录用户计算，root 进程会被系统静默
+#    拒绝——此前冷启动把 GUI 提权成 root，导致录屏黑屏、共享目录读不到
+#    （对端挂载报「找不到网络路径」）、挂载卷不进侧边栏，全部同源。
+#  - 创建虚拟网卡需要 root：GUI 在组网时弹一次系统授权，由 root 常驻组网
+#    核心（launchd 托管 com.doit9816.etf.core），之后 GUI 重启直接复用，
+#    无需再输密码。
 cat > "$MACOS/launch" <<'LAUNCH'
 #!/bin/sh
 DIR="$(cd "$(dirname "$0")" && pwd)"
 H="$HOME"
 
-# 已是 root：直接跑
+# sudo 场景维持旧行为（开发者/CLI 用户明确提权时按 root 跑）
 if [ "$(id -u)" -eq 0 ]; then
   exec "$DIR/etf-gui"
 fi
 
-# 关键：核心已在运行则普通用户直接启动，避免每次双击都弹密码框、且提权易失败退出
-# etfnet-cli node 不需 root，能查到 "Virtual IP" 即视为核心可用
-if "$DIR/etfnet-cli" node 2>/dev/null | grep -q "Virtual IP"; then
-  exec env HOME="$H" "$DIR/etf-gui"
-fi
-
-# 冷启动：核心未运行，需要 root 创建虚拟网卡，弹一次系统授权。
-# 注意：不能在此 shell 里用 nohup ... & 启动 GUI——osascript 的
-# `do shell script ... with administrator privileges` 退出时会杀掉它创建的
-# 整个进程组，nohup 报 "can't detach from console" 后子进程随即被杀，
-# 表现为「输完密码程序就退出」。改用 launchctl submit 交给 launchd 托管，
-# 进程脱离该进程组、可稳定常驻。
-GUI="$DIR/etf-gui"
-HELPER="$TMPDIR/etf-launch-helper.sh"
-[ -n "$TMPDIR" ] || HELPER="/tmp/etf-launch-helper.sh"
-# heredoc 不加引号：生成时展开 $H/$GUI，双引号会保留 → helper 里得到带引号的绝对路径
-cat > "$HELPER" <<HELPER_EOF
-#!/bin/sh
-launchctl remove com.doit9816.etf.gui 2>/dev/null || true
-launchctl submit -l com.doit9816.etf.gui -- env HOME="$H" "$GUI"
-HELPER_EOF
-chmod 755 "$HELPER"
-osascript -e "do shell script \"$HELPER\" with administrator privileges" >/dev/null 2>&1
-rm -f "$HELPER" 2>/dev/null || true
+exec env HOME="$H" "$DIR/etf-gui"
 LAUNCH
 chmod 755 "$MACOS/launch"
 

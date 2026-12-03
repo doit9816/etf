@@ -28,12 +28,15 @@ func (g *etfGUI) checkUpdateSilent() {
 }
 
 // msgBox: 线程安全弹窗（walk.MsgBox 必须在 UI 线程调用）
+// 注意：walk 的 Synchronize 是「投递后返回」的异步调用，不会等待闭包执行完。
+// 若像原来那样用外部变量 ret 接收返回值，函数会立刻返回 0（弹窗还没弹出），
+// 导致「点『是』也被当成取消」。这里用 channel 阻塞等待 UI 线程真正执行完。
 func (g *etfGUI) msgBox(title, text string, style walk.MsgBoxStyle) int {
-	var ret int
+	retCh := make(chan int, 1)
 	g.mw.Synchronize(func() {
-		ret = walk.MsgBox(g.mw, title, text, style)
+		retCh <- walk.MsgBox(g.mw, title, text, style)
 	})
-	return ret
+	return <-retCh
 }
 
 // onCheckUpdate: 手动检查更新并引导升级
@@ -51,15 +54,18 @@ func (g *etfGUI) onCheckUpdate() {
 			g.msgBox("检查更新", "已是最新版本 v"+core.AppVersion, walk.MsgBoxIconInformation)
 			return
 		}
+		g.logf("[更新] 已确认有新版，等待用户选择（资源: %s, 大小: %d）", info.Asset, info.Size)
 		ret := g.msgBox("发现新版本 "+info.Tag,
 			fmt.Sprintf("发现新版本 %s（当前 v%s），安装包 %.1f MB。\n\n是否立即下载并升级？\n升级过程中程序会自动退出。",
 				info.Tag, core.AppVersion, float64(info.Size)/1024/1024),
 			walk.MsgBoxIconQuestion|walk.MsgBoxYesNo)
+		g.logf("[更新] 用户选择 ret=%d（是=%d）", ret, walk.DlgCmdYes)
 		if ret != walk.DlgCmdYes {
 			g.setStatus("已取消升级")
 			return
 		}
 		g.setStatus("正在下载更新，请稍候…")
+		g.logf("[更新] 开始下载安装包…")
 		path, err := core.DownloadInstaller(info, g.logf)
 		if err != nil {
 			g.logf("[更新] 下载失败: %v", err)

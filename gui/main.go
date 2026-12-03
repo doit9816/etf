@@ -204,6 +204,7 @@ func main() {
 		Layout:   VBox{Margins: Margins{Left: 14, Top: 10, Right: 14, Bottom: 10}, Spacing: 6},
 		MenuItems: []MenuItem{
 			Action{Text: "检查更新", OnTriggered: g.onCheckUpdate},
+			Action{Text: "关于", OnTriggered: g.onAbout},
 		},
 		Children: []Widget{
 			// 全局：文件接收码（两个功能共用）+ 一键连接

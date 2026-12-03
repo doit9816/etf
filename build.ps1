@@ -4,7 +4,8 @@
 # 用法：powershell -File build.ps1            # 全量打包
 #       powershell -File build.ps1 -SkipObf   # 跳过混淆（快速调试用普通 go build）
 param(
-    [switch]$SkipObf
+    [switch]$SkipObf,
+    [string]$Version = "1.0.14"   # 语义化版本号（x.y.z），用于更新检测；正式发布由 CI 注入 tag 版本
 )
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
@@ -22,7 +23,6 @@ if (-not (Get-Command garble -ErrorAction SilentlyContinue)) { throw "未找到 
 # 只混淆本项目包；walk/win 依赖反射建窗口，全量混淆会 panic（双击打不开）
 $env:GOGARBLE = "etf,etf/..."
 
-$Version = Get-Date -Format "yyyyMMdd"
 $PkgRoot = "dist\pkg"
 $Dist    = "dist"
 
@@ -39,9 +39,9 @@ function Build-Gui($out) {
     # GUI（./gui 包）：-H windowsgui 隐藏控制台窗口
     $env:GOOS = "windows"; $env:GOARCH = "amd64"
     if ($SkipObf) {
-        go build -trimpath -ldflags "-s -w -H windowsgui" -o $out ./gui
+        go build -trimpath -ldflags "-s -w -H windowsgui -X etf/core.AppVersion=$Version" -o $out ./gui
     } else {
-        cmd /c "garble -literals -tiny -seed=random build -trimpath -ldflags ""-s -w -H windowsgui"" -o $out ./gui 2>&1"
+        cmd /c "garble -literals -tiny -seed=random build -trimpath -ldflags ""-s -w -H windowsgui -X etf/core.AppVersion=$Version"" -o $out ./gui 2>&1"
     }
     if ($LASTEXITCODE -ne 0) { throw "编译失败: GUI -> $out" }
     # 断言是 Windows GUI 子系统(2)。若为 3(控制台)，运行时会拖着一个黑窗口
@@ -58,17 +58,17 @@ function Build-Cli($os, $arch, $out) {
     if ($os -eq "windows") {
         # CLI（根包 .）：保留控制台子系统以便输出日志
         if ($SkipObf) {
-            go build -trimpath -ldflags "-s -w" -o $out .
+            go build -trimpath -ldflags "-s -w -X etf/core.AppVersion=$Version" -o $out .
         } else {
-            cmd /c "garble -literals -tiny -seed=random build -trimpath -ldflags ""-s -w"" -o $out . 2>&1"
+            cmd /c "garble -literals -tiny -seed=random build -trimpath -ldflags ""-s -w -X etf/core.AppVersion=$Version"" -o $out . 2>&1"
         }
     } else {
         # 交叉编译：无 cgo，走 core/dll_other.go 存根（目标机需 dylib/so）
         $env:CGO_ENABLED = "0"
         if ($SkipObf) {
-            go build -trimpath -ldflags "-s -w" -o $out .
+            go build -trimpath -ldflags "-s -w -X etf/core.AppVersion=$Version" -o $out .
         } else {
-            cmd /c "garble -literals -tiny -seed=random build -trimpath -ldflags ""-s -w"" -o $out . 2>&1"
+            cmd /c "garble -literals -tiny -seed=random build -trimpath -ldflags ""-s -w -X etf/core.AppVersion=$Version"" -o $out . 2>&1"
         }
         Remove-Item Env:CGO_ENABLED
     }

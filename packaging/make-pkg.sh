@@ -84,11 +84,24 @@ if "$DIR/etfnet-cli" node 2>/dev/null | grep -q "Virtual IP"; then
   exec env HOME="$H" "$DIR/etf-gui"
 fi
 
-# 冷启动：核心未运行，需要 root 创建虚拟网卡，弹一次系统授权
-# 用 nohup + 日志落盘，便于排查；保留当前用户 HOME 避免接收目录跑到 root 家目录
-LOG="$H/Library/Logs/etf/launch.log"
-mkdir -p "$(dirname "$LOG")" 2>/dev/null || true
-osascript -e "do shell script \"nohup env HOME='$H' '$DIR/etf-gui' >>'$LOG' 2>&1 &\" with administrator privileges" >/dev/null 2>&1
+# 冷启动：核心未运行，需要 root 创建虚拟网卡，弹一次系统授权。
+# 注意：不能在此 shell 里用 nohup ... & 启动 GUI——osascript 的
+# `do shell script ... with administrator privileges` 退出时会杀掉它创建的
+# 整个进程组，nohup 报 "can't detach from console" 后子进程随即被杀，
+# 表现为「输完密码程序就退出」。改用 launchctl submit 交给 launchd 托管，
+# 进程脱离该进程组、可稳定常驻。
+GUI="$DIR/etf-gui"
+HELPER="$TMPDIR/etf-launch-helper.sh"
+[ -n "$TMPDIR" ] || HELPER="/tmp/etf-launch-helper.sh"
+# heredoc 不加引号：生成时展开 $H/$GUI，双引号会保留 → helper 里得到带引号的绝对路径
+cat > "$HELPER" <<HELPER_EOF
+#!/bin/sh
+launchctl remove com.doit9816.etf.gui 2>/dev/null || true
+launchctl submit -l com.doit9816.etf.gui -- env HOME="$H" "$GUI"
+HELPER_EOF
+chmod 755 "$HELPER"
+osascript -e "do shell script \"$HELPER\" with administrator privileges" >/dev/null 2>&1
+rm -f "$HELPER" 2>/dev/null || true
 LAUNCH
 chmod 755 "$MACOS/launch"
 

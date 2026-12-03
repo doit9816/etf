@@ -1,4 +1,4 @@
-name: build
+﻿name: build
 
 # 触发方式
 #  1) 打 tag（v1.2.3）→ 构建全部平台并自动创建 Release、上传所有产物
@@ -48,7 +48,7 @@ jobs:
         run: |
           $env:GOOS = "windows"; $env:GOARCH = "amd64"; $env:CGO_ENABLED = "0"
           $ver = "$env:GITHUB_REF_NAME" -replace '^v',''
-          go build -trimpath -ldflags "-s -w -H windowsgui -X core.AppVersion=$ver" -o etf-gui.exe ./gui
+          go build -trimpath -ldflags "-s -w -H windowsgui -X etf/core.AppVersion=$ver" -o etf-gui.exe ./gui
           if ($LASTEXITCODE -ne 0) { throw "GUI 编译失败" }
           go build -trimpath -ldflags "-s -w" -o etf.exe .
           if ($LASTEXITCODE -ne 0) { throw "CLI 编译失败" }
@@ -120,7 +120,7 @@ jobs:
           VER="${GITHUB_REF_NAME#v}"
           case "$GITHUB_REF_NAME" in v*) ;; *) VER="0.0.0-dev" ;; esac
           go build -trimpath -ldflags "-s -w" -o etf .
-          go build -trimpath -ldflags "-s -w -X core.AppVersion=$VER" -o etf-gui ./gui-fyne
+          go build -trimpath -ldflags "-s -w -X etf/core.AppVersion=$VER" -o etf-gui ./gui-fyne
           file etf etf-gui
 
       - name: 取网络内核（EasyTier ${{ env.EASYTIER_VERSION }}）
@@ -194,7 +194,7 @@ jobs:
           VER="${GITHUB_REF_NAME#v}"
           case "$GITHUB_REF_NAME" in v*) ;; *) VER="0.0.0-dev" ;; esac
           CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o etf .
-          CGO_ENABLED=1 go build -trimpath -ldflags "-s -w -X core.AppVersion=$VER" -o etf-gui ./gui-fyne
+          CGO_ENABLED=1 go build -trimpath -ldflags "-s -w -X etf/core.AppVersion=$VER" -o etf-gui ./gui-fyne
           file etf etf-gui
 
       - name: 取网络内核（EasyTier ${{ env.EASYTIER_VERSION }}）

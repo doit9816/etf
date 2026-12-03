@@ -25,6 +25,7 @@ var AppVersion = "0.0.0"
 
 const (
 	repoAPI     = "https://api.github.com/repos/doit9816/etf/releases/latest"
+	assetAPI    = "https://api.github.com/repos/doit9816/etf/releases/assets/%d"
 	repoPageURL = "https://github.com/doit9816/etf/releases/latest"
 )
 
@@ -34,7 +35,8 @@ type ReleaseInfo struct {
 	Ver      string // 如 1.0.15
 	URL      string // Release 页面
 	Asset    string // 匹配当前平台的安装包名（空=该平台无自动升级）
-	AssetURL string // 安装包下载地址
+	AssetURL string // 安装包下载地址（browser_download_url，走 github.com，国内常被墙）
+	AssetID  int64  // GitHub asset id，用于走 api.github.com 拿 CDN 直链（国内可达）
 	Size     int64  // 安装包字节数
 }
 
@@ -52,6 +54,7 @@ func CheckUpdate(logf func(string, ...any)) (*ReleaseInfo, bool, error) {
 		return nil, false, err
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("User-Agent", "etf-updater")
 	say("[更新] 正在检查最新版本…")
 	resp, err := client.Do(req)
 	if err != nil {
@@ -66,6 +69,7 @@ func CheckUpdate(logf func(string, ...any)) (*ReleaseInfo, bool, error) {
 		HTMLURL    string `json:"html_url"`
 		Prerelease bool   `json:"prerelease"`
 		Assets     []struct {
+			ID   int64  `json:"id"`
 			Name string `json:"name"`
 			Size int64  `json:"size"`
 			URL  string `json:"browser_download_url"`
@@ -91,7 +95,7 @@ func CheckUpdate(logf func(string, ...any)) (*ReleaseInfo, bool, error) {
 	}
 	for _, a := range rel.Assets {
 		if want != "" && a.Name == want {
-			info.Asset, info.AssetURL, info.Size = a.Name, a.URL, a.Size
+			info.Asset, info.AssetURL, info.Size, info.AssetID = a.Name, a.URL, a.Size, a.ID
 			break
 		}
 	}
@@ -149,7 +153,35 @@ func DownloadInstaller(info *ReleaseInfo, logf func(string, ...any)) (string, er
 	}
 	client := &http.Client{Timeout: 10 * time.Minute}
 	say("[更新] 正在下载 %s（%.1f MB）…", info.Asset, float64(info.Size)/1024/1024)
-	resp, err := client.Get(info.AssetURL)
+
+	// browser_download_url 走 github.com，国内常被墙导致下载卡死。
+	// 优先经 api.github.com 的 asset 接口（可达）拿 302 跳转后的 CDN 直链，
+	// 该 CDN（release-assets.githubusercontent.com）国内通常可达。
+	downloadURL := info.AssetURL
+	if info.AssetID > 0 {
+		apiURL := fmt.Sprintf(assetAPI, info.AssetID)
+		if req, e := http.NewRequest("GET", apiURL, nil); e == nil {
+			req.Header.Set("Accept", "application/octet-stream")
+			req.Header.Set("User-Agent", "etf-updater")
+			noRedirect := &http.Client{
+				Timeout: 30 * time.Second,
+				CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse },
+			}
+			if r, e := noRedirect.Do(req); e == nil {
+				if loc := r.Header.Get("Location"); (r.StatusCode == http.StatusFound || r.StatusCode == http.StatusTemporaryRedirect) && loc != "" {
+					downloadURL = loc
+					say("[更新] 已切换到加速下载地址")
+				}
+				_ = r.Body.Close()
+			}
+		}
+	}
+
+	resp, err := client.Get(downloadURL)
+	if err != nil && downloadURL != info.AssetURL {
+		say("[更新] 加速地址不可用，回退默认地址: %v", err)
+		resp, err = client.Get(info.AssetURL)
+	}
 	if err != nil {
 		return "", fmt.Errorf("下载失败: %v", err)
 	}

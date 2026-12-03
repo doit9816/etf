@@ -156,16 +156,28 @@ func MountRemote(hostPort, password, drive string, logf func(string, ...any)) (s
 			Host:   net.JoinHostPort(host, port),
 			Path:   "/",
 		}
-		out, err := runCmd("osascript", "-e", fmt.Sprintf(`mount volume "%s"`, u.String()))
-		if err != nil {
-			return "", fmt.Errorf("%v: %s", err, tailLine(out))
+		// 已挂载则跳过 osascript mount，避免重复挂载触发 -5014 错误
+		if mp, _ := findWebdavMount(); mp != "" {
+			say("[挂载] 检测到已挂载的 WebDAV 卷，跳过重复挂载")
+		} else {
+			out, err := runCmd("osascript", "-e", fmt.Sprintf(`mount volume "%s"`, u.String()))
+			if err != nil {
+				return "", fmt.Errorf("%v: %s", err, tailLine(out))
+			}
 		}
 		// macOS 默认用 IP 作卷名，改成可读名称（失败只记日志，不影响挂载）
 		renameWebDAVMount("etf 快传", say)
 		// macOS 默认不在桌面显示网络服务器卷，用户会误以为没挂上；
 		// 开启后桌面立即可见「etf 快传」磁盘图标
 		ensureDesktopMountVisible(say)
-		return fmt.Sprintf("已挂载 /Volumes/etf 快传 ← %s（Finder 侧边栏可见）", httpURL), nil
+		// 关键：通过 osascript 挂载的 WebDAV 卷，Finder 有时不会自动纳入侧边栏「位置」，
+		// open 一下挂载点可强制 Finder 识别并在侧边栏/桌面显示（无需完全磁盘访问权限）。
+		mp, _ := findWebdavMount()
+		revealWebDAVMount(mp, say)
+		if mp != "" {
+			return fmt.Sprintf("已挂载 %s ← %s（已在 Finder 中显示）", mp, httpURL), nil
+		}
+		return fmt.Sprintf("已挂载 ← %s（请在 Finder 侧边栏查看）", httpURL), nil
 	default:
 		return "", fmt.Errorf("当前系统请手动挂载: mkdir /mnt/etf && mount -t davfs %s /mnt/etf", httpURL)
 	}

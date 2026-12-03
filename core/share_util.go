@@ -2,6 +2,7 @@
 package core
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -88,7 +89,17 @@ func renameWebDAVMount(name string, say func(string, ...any)) {
 		}
 	}
 	if err := os.Rename(old, dst); err != nil {
-		logf("[挂载] 卷改名失败: %v", err)
+		// os.Rename 改 /Volumes 挂载点受 TCC「完全磁盘访问权限」限制，
+		// 非授权进程会报 operation not permitted。回退用 Finder AppleScript 改名
+		// （Finder 自身有该权限），成功后 mount 表与侧边栏都会跟随更新。
+		oldBase := filepath.Base(old)
+		script := fmt.Sprintf(`tell application "Finder" to set name of disk "%s" to "%s"`, oldBase, name)
+		if out, e := runCmd("osascript", "-e", script); e == nil {
+			logf("[挂载] 卷已通过 Finder 改名: %s → %s", oldBase, name)
+			return
+		} else {
+			logf("[挂载] 卷改名失败（Finder 也拒绝，卷以 IP 名显示不影响使用）: %s", tailLine(out))
+		}
 		return
 	}
 	logf("[挂载] 卷已改名: %s → %s", filepath.Base(old), name)
@@ -116,6 +127,26 @@ func ensureDesktopMountVisible(say func(string, ...any)) {
 		return
 	}
 	logf("[挂载] 已开启「桌面显示网络磁盘」并刷新 Finder")
+}
+
+// revealWebDAVMount: 用 Finder 打开挂载卷，强制它出现在侧边栏「位置」和桌面。
+// macOS 通过 osascript mount volume 挂载的 WebDAV 卷，Finder 有时不会自动
+// 刷进侧边栏（尤其卷名是裸 IP 时）；open 挂载点是系统认可的「用户访问」动作，
+// 不需要完全磁盘访问权限，能可靠唤醒 Finder 显示该卷。
+func revealWebDAVMount(mp string, say func(string, ...any)) {
+	logf := func(f string, a ...any) {
+		if say != nil {
+			say(f, a...)
+		}
+	}
+	if mp == "" {
+		return
+	}
+	if out, err := runCmd("open", mp); err != nil {
+		logf("[挂载] Finder 显示卷失败（卷已挂载，可手动打开）: %s", tailLine(out))
+		return
+	}
+	logf("[挂载] 已在 Finder 中打开挂载卷（侧边栏/桌面应可见）")
 }
 
 // findWebdavMount: 查找本机第一个 WebDAV 挂载点（darwin 卸载用）

@@ -4,11 +4,12 @@
 package main
 
 import (
-	"os/exec"
+	"syscall"
 
+	"etf/core"
 	"github.com/lxn/walk"
 	. "github.com/lxn/walk/declarative"
-	"etf/core"
+	"github.com/lxn/win"
 )
 
 const (
@@ -16,9 +17,12 @@ const (
 	aboutReleaseURL = "https://github.com/doit9816/etf/releases"
 )
 
-// openURL: 用系统默认浏览器打开链接（explorer 打开 URL 不弹黑窗口）
+// openURL: 用系统默认浏览器打开链接。
+// 不用 explorer——本程序常以管理员身份运行，提权进程调 explorer 打开 URL
+// 会被 UIPI 拦截、毫无反应（点链接跳不动的原因）；ShellExecute 无此限制。
 func openURL(url string) {
-	_ = exec.Command("explorer", url).Start()
+	win.ShellExecute(0, syscall.StringToUTF16Ptr("open"),
+		syscall.StringToUTF16Ptr(url), nil, nil, win.SW_SHOWNORMAL)
 }
 
 // onAbout: 弹出「关于」对话框，展示版本号、功能介绍并引导关注项目

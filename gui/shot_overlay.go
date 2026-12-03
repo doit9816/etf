@@ -15,14 +15,23 @@ type overlayState struct {
 	hwnd   win.HWND
 	vx, vy int32 // 虚拟屏左上（窗口原点）
 	vw, vh int32
-	memDC  win.HDC
+	memDC  win.HDC // 原始抓屏
 	memBmp win.HBITMAP
 	oldBmp win.HGDIOBJ
+
+	// 预渲染的暗化背景（原图+暗化合成一次）。拖动时直接 BitBlt 这张，
+	// 不再每帧新建 DIB + 全屏 AlphaBlend（那是拖动闪烁的主因）。
+	dimDC  win.HDC
+	dimBmp win.HBITMAP
+	oldDim win.HGDIOBJ
 
 	dragging bool
 	sx, sy   int32 // 起点（屏幕坐标）
 	cx, cy   int32 // 当前点（屏幕坐标）
 	hasSel   bool
+	// 上一次绘制的选区（屏幕坐标），拖动时只失效旧+新选区包围盒，避免全屏重绘闪烁
+	psx, psy, pcx, pcy int32
+	hadPaint           bool
 
 	ok       bool
 	finished bool
@@ -59,12 +68,22 @@ func (m *shotMgr) runOverlay() (*shotSel, bool) {
 	m.ov = o
 	defer func() { m.ov = nil }()
 
-	// 抓全屏（窗口显示前）
+	// 抓全屏（窗口显示前）。
+	// 关键：不要用 CAPTUREBLT——它会把分层窗口一起抓入，但在远程桌面、
+	// 硬件加速窗口（视频/浏览器/微信）场景会把画面抓成全黑。纯 SRCCOPY 最稳。
 	screenDC := win.GetDC(0)
 	o.memDC = win.CreateCompatibleDC(screenDC)
 	o.memBmp = win.CreateCompatibleBitmap(screenDC, vw, vh)
 	o.oldBmp = win.SelectObject(o.memDC, win.HGDIOBJ(o.memBmp))
-	win.BitBlt(o.memDC, 0, 0, vw, vh, screenDC, vx, vy, win.SRCCOPY|win.CAPTUREBLT)
+	win.BitBlt(o.memDC, 0, 0, vw, vh, screenDC, vx, vy, win.SRCCOPY)
+
+	// 预渲染暗化背景到 dimDC：原图 + 一次暗化。之后每帧只 BitBlt 它，
+	// 避免 WM_PAINT 里反复 CreateDIBSection + 全屏 AlphaBlend 导致拖动闪烁。
+	o.dimDC = win.CreateCompatibleDC(screenDC)
+	o.dimBmp = win.CreateCompatibleBitmap(screenDC, vw, vh)
+	o.oldDim = win.SelectObject(o.dimDC, win.HGDIOBJ(o.dimBmp))
+	win.BitBlt(o.dimDC, 0, 0, vw, vh, o.memDC, 0, 0, win.SRCCOPY)
+	overlayDim(o.dimDC, vw, vh)
 	win.ReleaseDC(0, screenDC)
 
 	cls, _ := syscall.UTF16PtrFromString("etf-shot-overlay")
@@ -98,12 +117,48 @@ func (m *shotMgr) runOverlay() (*shotSel, bool) {
 }
 
 func (o *overlayState) cleanupDC() {
+	if o.dimDC != 0 {
+		win.SelectObject(o.dimDC, o.oldDim)
+		win.DeleteObject(win.HGDIOBJ(o.dimBmp))
+		win.DeleteDC(o.dimDC)
+		o.dimDC, o.dimBmp = 0, 0
+	}
 	if o.memDC != 0 {
 		win.SelectObject(o.memDC, o.oldBmp)
 		win.DeleteObject(win.HGDIOBJ(o.memBmp))
 		win.DeleteDC(o.memDC)
 		o.memDC, o.memBmp = 0, 0
 	}
+}
+
+// overlayDim: 用一张 1x1 半透明黑位图把 DC 整幅叠暗（仅在预渲染时调用一次）
+func overlayDim(dc win.HDC, w, h int32) {
+	dimDC := win.CreateCompatibleDC(dc)
+	var bi win.BITMAPINFOHEADER
+	bi.BiSize = uint32(unsafe.Sizeof(bi))
+	bi.BiWidth = 1
+	bi.BiHeight = 1
+	bi.BiPlanes = 1
+	bi.BiBitCount = 32
+	bi.BiCompression = win.BI_RGB
+	var info win.BITMAPINFO
+	info.BmiHeader = bi
+	var bits unsafe.Pointer
+	dbmp := win.CreateDIBSection(dimDC, &info.BmiHeader, win.DIB_RGB_COLORS, &bits, 0, 0)
+	if dbmp == 0 {
+		win.DeleteDC(dimDC)
+		return
+	}
+	if bits != nil {
+		p := (*[4]byte)(bits)
+		p[0], p[1], p[2], p[3] = 0, 0, 0, 255
+	}
+	oldBmp := win.SelectObject(dimDC, win.HGDIOBJ(dbmp))
+	bl := win.BLENDFUNCTION{BlendOp: 0 /*AC_SRC_OVER*/, SourceConstantAlpha: 110}
+	win.AlphaBlend(dc, 0, 0, w, h, dimDC, 0, 0, 1, 1, bl)
+	win.SelectObject(dimDC, oldBmp)
+	win.DeleteObject(win.HGDIOBJ(dbmp))
+	win.DeleteDC(dimDC)
 }
 
 func (o *overlayState) cancel() {
@@ -159,15 +214,50 @@ func (o *overlayState) finish() {
 
 // selRect: 归一化选区（屏幕坐标）
 func (o *overlayState) selRect() (l, t, r, b int32) {
-	l, r = o.sx, o.cx
+	return normSel(o.sx, o.sy, o.cx, o.cy)
+}
+
+func normSel(sx, sy, cx, cy int32) (l, t, r, b int32) {
+	l, r = sx, cx
 	if l > r {
 		l, r = r, l
 	}
-	t, b = o.sy, o.cy
+	t, b = sy, cy
 	if t > b {
 		t, b = b, t
 	}
 	return l, t, r, b
+}
+
+// invalidateSel: 只失效「上一次绘制的选区 ∪ 当前选区」的包围盒（客户区坐标），
+// 替代拖动时的全屏 InvalidateRect(nil)。暗化背景是静态的，选区外的像素无需重绘。
+func (o *overlayState) invalidateSel() {
+	cl, ct, cr, cb := normSel(o.sx, o.sy, o.cx, o.cy)
+	l, t, r, b := cl, ct, cr, cb
+	if o.hadPaint {
+		pl, pt, pr, pb := normSel(o.psx, o.psy, o.pcx, o.pcy)
+		if pl < l {
+			l = pl
+		}
+		if pt < t {
+			t = pt
+		}
+		if pr > r {
+			r = pr
+		}
+		if pb > b {
+			b = pb
+		}
+	}
+	const pad = int32(8) // 给边框和尺寸提示留外扩
+	var rc win.RECT
+	rc.Left = l - o.vx - pad
+	rc.Top = t - o.vy - pad
+	rc.Right = r - o.vx + pad
+	rc.Bottom = b - o.vy + pad
+	win.InvalidateRect(o.hwnd, &rc, false)
+	o.psx, o.psy, o.pcx, o.pcy = o.sx, o.sy, o.cx, o.cy
+	o.hadPaint = true
 }
 
 func overlayPt(lp uintptr) (int32, int32) {
@@ -197,13 +287,16 @@ func overlayWndProc(hwnd, msg, wp, lp uintptr) (ret uintptr) {
 		o.sx, o.sy = x+o.vx, y+o.vy
 		o.cx, o.cy = o.sx, o.sy
 		win.SetCapture(o.hwnd)
-		win.InvalidateRect(o.hwnd, nil, false)
+		o.invalidateSel()
 		return 0
 	case win.WM_MOUSEMOVE:
 		if o.dragging {
 			x, y := overlayPt(lp)
-			o.cx, o.cy = x+o.vx, y+o.vy
-			win.InvalidateRect(o.hwnd, nil, false)
+			nx, ny := x+o.vx, y+o.vy
+			if nx != o.cx || ny != o.cy {
+				o.cx, o.cy = nx, ny
+				o.invalidateSel() // 局部失效，消除全屏重绘闪烁
+			}
 		}
 		return 0
 	case win.WM_LBUTTONUP:
@@ -212,10 +305,11 @@ func overlayWndProc(hwnd, msg, wp, lp uintptr) (ret uintptr) {
 			o.cx, o.cy = x+o.vx, y+o.vy
 			o.dragging = false
 			win.ReleaseCapture()
-			win.InvalidateRect(o.hwnd, nil, false)
 			l, t, r, b := o.selRect()
 			if r-l >= 2 && b-t >= 2 {
 				o.finish()
+			} else {
+				o.invalidateSel() // 选区无效：擦掉已画的框
 			}
 		}
 		return 0
@@ -248,37 +342,14 @@ func overlayWndProc(hwnd, msg, wp, lp uintptr) (ret uintptr) {
 	return win.DefWindowProc(win.HWND(hwnd), mid, wp, lp)
 }
 
-// paint: 原图 → 暗化 → 选区恢复亮度 → 边框 + 尺寸提示
+// paint: 预渲染暗化背景（一次 BitBlt）→ 选区恢复亮度 → 边框 + 尺寸提示。
+// 暗化层已在抓屏时合成好，拖动时不再每帧建 DIB/AlphaBlend，消除闪烁。
 func (o *overlayState) paint(hwnd win.HWND) {
 	var ps win.PAINTSTRUCT
 	hdc := win.BeginPaint(hwnd, &ps)
 	defer win.EndPaint(hwnd, &ps)
 
-	win.BitBlt(hdc, 0, 0, o.vw, o.vh, o.memDC, 0, 0, win.SRCCOPY)
-
-	// 整屏暗化（1x1 黑色源拉伸）
-	dimDC := win.CreateCompatibleDC(hdc)
-	var bi win.BITMAPINFOHEADER
-	bi.BiSize = uint32(unsafe.Sizeof(bi))
-	bi.BiWidth = 1
-	bi.BiHeight = 1
-	bi.BiPlanes = 1
-	bi.BiBitCount = 32
-	bi.BiCompression = win.BI_RGB
-	var info win.BITMAPINFO
-	info.BmiHeader = bi
-	var bits unsafe.Pointer
-	dbmp := win.CreateDIBSection(dimDC, &info.BmiHeader, win.DIB_RGB_COLORS, &bits, 0, 0)
-	if bits != nil {
-		p := (*[4]byte)(bits)
-		p[0], p[1], p[2], p[3] = 0, 0, 0, 255
-	}
-	oldBmp := win.SelectObject(dimDC, win.HGDIOBJ(dbmp))
-	bl := win.BLENDFUNCTION{BlendOp: 0 /*AC_SRC_OVER*/, SourceConstantAlpha: 110}
-	win.AlphaBlend(hdc, 0, 0, o.vw, o.vh, dimDC, 0, 0, 1, 1, bl)
-	win.SelectObject(dimDC, oldBmp)
-	win.DeleteObject(win.HGDIOBJ(dbmp))
-	win.DeleteDC(dimDC)
+	win.BitBlt(hdc, 0, 0, o.vw, o.vh, o.dimDC, 0, 0, win.SRCCOPY)
 
 	if o.hasSel {
 		l, t, r, b := o.selRect()

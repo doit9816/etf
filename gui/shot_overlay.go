@@ -69,13 +69,14 @@ func (m *shotMgr) runOverlay() (*shotSel, bool) {
 	defer func() { m.ov = nil }()
 
 	// 抓全屏（窗口显示前）。
-	// 关键：不要用 CAPTUREBLT——它会把分层窗口一起抓入，但在远程桌面、
-	// 硬件加速窗口（视频/浏览器/微信）场景会把画面抓成全黑。纯 SRCCOPY 最稳。
+	// 不用 CAPTUREBLT（分层窗口在远程桌面/硬件加速场景会抓黑）；纯 SRCCOPY。
+	// 双屏关键：副屏在左侧/上方时 vx/vy 为负，GetDC(0)+负坐标 BitBlt 会抓黑。
+	// 改走 grabVirtualScreen：整屏抓底图 + 逐显示器 CreateDC 覆盖修正。
 	screenDC := win.GetDC(0)
 	o.memDC = win.CreateCompatibleDC(screenDC)
 	o.memBmp = win.CreateCompatibleBitmap(screenDC, vw, vh)
 	o.oldBmp = win.SelectObject(o.memDC, win.HGDIOBJ(o.memBmp))
-	win.BitBlt(o.memDC, 0, 0, vw, vh, screenDC, vx, vy, win.SRCCOPY)
+	grabVirtualScreen(o.memDC, vx, vy, vw, vh)
 
 	// 预渲染暗化背景到 dimDC：原图 + 一次暗化。之后每帧只 BitBlt 它，
 	// 避免 WM_PAINT 里反复 CreateDIBSection + 全屏 AlphaBlend 导致拖动闪烁。

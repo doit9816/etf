@@ -114,6 +114,7 @@ type fyneGUI struct {
 
 	mu       sync.Mutex
 	busy     bool
+	scanning bool
 	peers    []core.PeerInfo
 	receiver *core.ReceiveListener
 	localVIP string
@@ -440,6 +441,27 @@ func (g *fyneGUI) onDisconnect() {
 }
 
 // refreshPeers: 发现网段内的可发送节点，填入下拉框
+// refreshPeersAsync: 后台扫描设备（不占用 busy）。
+// 扫描耗时可长达数十秒（网段探测），放在 busy 里会导致扫描期间
+// 点共享/挂载全部提示「程序正忙」。独立 scanning 标志只防止并发扫描。
+func (g *fyneGUI) refreshPeersAsync() {
+	g.mu.Lock()
+	if g.scanning {
+		g.mu.Unlock()
+		return
+	}
+	g.scanning = true
+	g.mu.Unlock()
+	go func() {
+		defer func() {
+			g.mu.Lock()
+			g.scanning = false
+			g.mu.Unlock()
+		}()
+		g.refreshPeers()
+	}()
+}
+
 func (g *fyneGUI) refreshPeers() {
 	g.mu.Lock()
 	vip := g.localVIP
@@ -677,7 +699,7 @@ func (g *fyneGUI) onConnectOnly() {
 			g.setStatus("连接失败: " + err.Error())
 			return
 		}
-		g.refreshPeers()
+		g.refreshPeersAsync()
 	}()
 }
 
@@ -707,21 +729,11 @@ func (g *fyneGUI) onRefresh() {
 				g.setStatus("连接失败: " + err.Error())
 				return
 			}
-			g.refreshPeers()
+			g.refreshPeersAsync()
 		}()
 		return
 	}
-	g.mu.Lock()
-	g.busy = true
-	g.mu.Unlock()
-	go func() {
-		defer func() {
-			g.mu.Lock()
-			g.busy = false
-			g.mu.Unlock()
-		}()
-		g.refreshPeers()
-	}()
+	g.refreshPeersAsync()
 }
 
 /* ---------------- 磁盘共享 ---------------- */

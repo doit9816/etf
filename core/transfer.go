@@ -291,7 +291,24 @@ func StartReceiver(port, outDir string, onEvent func(msg string)) (*ReceiveListe
 	}
 	ln, err := net.Listen("tcp", ":"+port)
 	if err != nil {
-		return nil, err
+		// 端口被占（典型：升级前的残留实例尚未退出）时自动重试，
+		// 避免本机接收"隐形"导致对方设备发现不到这台机器。
+		lastErr := err
+		for i := 0; i < 3; i++ {
+			if onEvent != nil {
+				onEvent(fmt.Sprintf("[接收] 端口 %s 被占用（%v），2 秒后重试…", port, lastErr))
+			}
+			time.Sleep(2 * time.Second)
+			ln, err = net.Listen("tcp", ":"+port)
+			if err == nil {
+				lastErr = nil
+				break
+			}
+			lastErr = err
+		}
+		if lastErr != nil {
+			return nil, lastErr
+		}
 	}
 	rl := &ReceiveListener{ln: ln}
 	say := func(format string, a ...any) {

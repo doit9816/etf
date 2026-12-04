@@ -5,7 +5,7 @@
 #       powershell -File build.ps1 -SkipObf   # 跳过混淆（快速调试用普通 go build）
 param(
     [switch]$SkipObf,
-    [string]$Version = "1.0.21"   # 语义化版本号（x.y.z），用于更新检测；正式发布由 CI 注入 tag 版本
+    [string]$Version = "1.0.22"   # 语义化版本号（x.y.z），用于更新检测；正式发布由 CI 注入 tag 版本
 )
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot

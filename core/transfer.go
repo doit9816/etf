@@ -202,45 +202,18 @@ func DiscoverPeers(subnet, selfIP, port string, logf func(string)) []PeerInfo {
 		return nil
 	}
 
-	// 方式二：网段扫描（外部 easytier-core 模式兜底）
-	ip := net.ParseIP(selfIP).To4()
-	if ip == nil {
-		return nil
-	}
-	base := binary.BigEndian.Uint32(ip)
-	base &^= 0xff // 取 /24 网段
-	self := binary.BigEndian.Uint32(ip)
-
-	var mu sync.Mutex
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, 16)
-	var results []PeerInfo
-
-	for i := uint32(1); i <= 254; i++ {
-		idx := base | i
-		if idx == self {
-			continue
-		}
-		wg.Add(1)
-		go func(idx uint32) {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			ipb := make(net.IP, 4)
-			binary.BigEndian.PutUint32(ipb, idx)
-			if pi, ok := probeDiscoverHandshake(ipb.String(), port); ok {
-				mu.Lock()
-				results = append(results, pi)
-				mu.Unlock()
-			}
-		}(idx)
-	}
-	wg.Wait()
-	sortPeers(results)
+	// 方式二：外部核心模式（如 Mac 的 root core）—— 扫描隔离到子进程。
+	// 大量并发 dial 不可达地址会冻结本进程的 Go 网络 runtime（实测 dial 卡死
+	// → 扫描协程永久泄漏 → accept 全失效 → GUI 无法接收入站连接），
+	// 子进程卡死由上层强杀重来，主进程不受影响。
 	if logf != nil {
-		logf(fmt.Sprintf("[发现] 扫描完成，%d 台设备可接收文件", len(results)))
+		logf("[发现] 正在扫描虚拟网内的设备...")
 	}
-	return results
+	res := pollPeersExternal(selfIP, port)
+	if logf != nil {
+		logf(fmt.Sprintf("[发现] 扫描完成，%d 台设备可接收文件", len(res)))
+	}
+	return res
 }
 
 func sortPeers(p []PeerInfo) {

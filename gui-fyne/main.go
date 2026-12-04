@@ -141,6 +141,11 @@ func (g *fyneGUI) setBar(v float64)   { g.ui(func() { g.bar.SetValue(v) }) }
 func (g *fyneGUI) recvDir() string    { return g.saveLE.Text }
 
 func main() {
+	// 扫描子进程分支：必须放在单实例检测之前——子进程不抢端口、扫描完立即退出
+	if len(os.Args) > 1 && os.Args[1] == "__scanpeers" {
+		core.RunScanPeersSub(os.Args[2:])
+		return
+	}
 	// 单实例检测：重复启动直接提示并退出，避免多个实例抢 9321/9323 端口
 	// 导致「程序正忙」「地址已被占用」刷屏（本进程存活期间哨兵端口独占）
 	release := acquireSingleInstance()
@@ -325,7 +330,7 @@ func main() {
 			go func() {
 				time.Sleep(2 * time.Second)
 				g.refreshPeersAsync()
-				g.startPolling() // 之后转入 15 秒轻量轮询，新设备上线自动进列表
+				g.startPolling() // 之后转入 30 秒轻量轮询，新设备上线自动进列表
 			}()
 		}()
 	}
@@ -528,7 +533,7 @@ func displayOf(p core.PeerInfo) string {
 
 /* ---------------- 设备自动刷新轮询 ---------------- */
 
-// startPolling: 连接成功后启动设备自动刷新（每 15 秒一次轻量轮询）。
+// startPolling: 连接成功后启动设备自动刷新（每 30 秒一次轻量轮询）。
 // 让后来上线的设备不用手动点「刷新」就自动出现在列表里。
 func (g *fyneGUI) startPolling() {
 	g.mu.Lock()
@@ -541,7 +546,7 @@ func (g *fyneGUI) startPolling() {
 	done := g.pollDone
 	g.mu.Unlock()
 	go func() {
-		t := time.NewTicker(15 * time.Second)
+		t := time.NewTicker(30 * time.Second)
 		defer t.Stop()
 		for {
 			select {

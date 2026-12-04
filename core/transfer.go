@@ -4,12 +4,15 @@ package core
 
 import (
 	"bufio"
+	"context"
 	"encoding/binary"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"io"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -244,6 +247,44 @@ func sortPeers(p []PeerInfo) {
 	sort.Slice(p, func(a, b int) bool { return p[a].IP < p[b].IP })
 }
 
+// RunScanPeersSub: 子命令入口（__scanpeers）—— 在独立子进程里快扫 /24 并输出
+// JSON 设备列表。GUI 主进程通过 pollPeersExternal 调起，扫描卡死时由上层强杀，
+// 与 GUI 进程的网络 runtime 完全隔离。
+func RunScanPeersSub(args []string) {
+	fs := flag.NewFlagSet("__scanpeers", flag.ExitOnError)
+	ip := fs.String("ip", "", "本机虚拟 IP")
+	port := fs.String("port", "9321", "探测端口")
+	_ = fs.Parse(args)
+	if *ip == "" {
+		os.Exit(2)
+	}
+	cands := subnetCandidates(*ip)
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	// 并发与超时与全量扫描一致（实测安全）；大量不可达 dial 时子进程死了就死了，
+	// 由上层杀掉重来，不影响 GUI
+	sem := make(chan struct{}, 16)
+	var out []PeerInfo
+	for _, c := range cands {
+		c := c
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			if pi, ok := probeDiscoverHandshakeTO(c.IP, *port, 1500*time.Millisecond, 2*time.Second); ok {
+				mu.Lock()
+				out = append(out, pi)
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	sortPeers(out)
+	b, _ := json.Marshal(out)
+	fmt.Println(string(b))
+}
+
 // subnetCandidates: 生成 /24 网段内除本机外的全部候选 IP（外部核心模式兜底）
 func subnetCandidates(selfIP string) []PeerInfo {
 	ip := net.ParseIP(selfIP).To4()
@@ -268,48 +309,49 @@ func subnetCandidates(selfIP string) []PeerInfo {
 
 // PollPeers: 周期性轻量发现设备（GUI 定时刷新用，与全量扫描 DiscoverPeers 相比）。
 //   - DLL 模式：直接读实例路由表拿候选（瞬时），不等待路由同步重试；
-//   - 外部核心模式：快扫 /24（短超时 + 高并发，一轮约数秒）。
+//   - 外部核心模式：经子进程快扫 /24 —— 大量并发 dial 不可达地址会冻结本进程的
+//     Go 网络 runtime（实测：dial 卡死→扫描协程永久泄漏→accept 全部失效→
+//     GUI 完全无法接收入站连接），因此扫描隔离在短命子进程里，卡死就杀。
 //
-// 对每个候选做短超时握手，只返回确认在线的设备；host 为空时沿用候选已知主机名。
-// 适合每 10~20 秒调用一次，让新上线的设备自动出现在设备列表里。
+// 返回确认在线的设备列表。适合每 30 秒调用一次。
 func PollPeers(selfIP, port string) []PeerInfo {
-	var cands []PeerInfo
 	if len(InstanceInfos()) > 0 {
-		cands = peersFromRoutes(selfIP)
-	} else {
-		cands = subnetCandidates(selfIP)
+		// DLL 模式：候选来自路由表，通常只有几台，进程内握手无风险
+		cands := peersFromRoutes(selfIP)
+		var out []PeerInfo
+		for _, c := range cands {
+			if pi, ok := probeDiscoverHandshakeFast(c.IP, port); ok {
+				out = append(out, pi)
+			}
+		}
+		sortPeers(out)
+		return out
 	}
-	if len(cands) == 0 {
+	return pollPeersExternal(selfIP, port)
+}
+
+// pollPeersExternal: 在子进程里跑 /24 快扫，主进程与扫描完全隔离。
+// 子进程卡死（utun 写队列堵塞等原因）时强杀重来，GUI 不受影响。
+func pollPeersExternal(selfIP, port string) []PeerInfo {
+	exe, err := os.Executable()
+	if err != nil {
 		return nil
 	}
-	known := map[string]string{}
-	for _, c := range cands {
-		if c.Host != "" {
-			known[c.IP] = c.Host
-		}
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, exe, "__scanpeers", "--ip", selfIP, "--port", port)
+	out, err := cmd.Output()
+	if ctx.Err() == context.DeadlineExceeded {
+		return nil
 	}
-
-	var mu sync.Mutex
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, 32)
-	var out []PeerInfo
-	for _, c := range cands {
-		c := c
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			if pi, ok := probeDiscoverHandshakeFast(c.IP, port); ok {
-				mu.Lock()
-				out = append(out, pi)
-				mu.Unlock()
-			}
-		}()
+	if err != nil {
+		return nil
 	}
-	wg.Wait()
-	sortPeers(out)
-	return out
+	var res []PeerInfo
+	if json.Unmarshal(out, &res) != nil {
+		return nil
+	}
+	return res
 }
 
 // isLocalIP: 判断 IP 是否属于本机任一网卡（含所有虚拟网卡）。
@@ -577,4 +619,9 @@ func Human(n int64) string {
 		return fmt.Sprintf("%.1fKB", float64(n)/k)
 	}
 	return fmt.Sprintf("%dB", n)
+}
+
+// DebugProbe: 临时诊断入口（tmp-probe 用），返回握手应答原文
+func DebugProbe(cand, port string) (PeerInfo, bool) {
+	return probeDiscoverHandshakeTO(cand, port, 3*time.Second, 2*time.Second)
 }

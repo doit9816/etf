@@ -49,6 +49,9 @@ func main() {
 		cmdMount(os.Args[2:])
 	case "umount":
 		cmdUnmount(os.Args[2:])
+	case "__scanpeers":
+		core.RunScanPeersSub(os.Args[2:])
+		return
 	default:
 		usage()
 	}

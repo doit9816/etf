@@ -407,7 +407,7 @@ func main() {
 			}
 			time.Sleep(2 * time.Second) // 让共享状态提示先落地，避免被「正在搜索设备」覆盖
 			g.refreshPeers()
-			g.startPolling() // 之后转入 15 秒轻量轮询，新设备上线自动进列表
+			g.startPolling() // 之后转入 30 秒轻量轮询，新设备上线自动进列表
 		}()
 	}
 
@@ -661,7 +661,7 @@ func displayOf(p core.PeerInfo) string {
 
 /* ---------------- 设备自动刷新轮询 ---------------- */
 
-// startPolling: 连接成功后启动设备自动刷新（每 15 秒一次轻量轮询）。
+// startPolling: 连接成功后启动设备自动刷新（每 30 秒一次轻量轮询）。
 // 让后来上线的设备不用手动点「刷新」就自动出现在列表里。
 func (g *etfGUI) startPolling() {
 	g.mu.Lock()
@@ -674,7 +674,7 @@ func (g *etfGUI) startPolling() {
 	done := g.pollDone
 	g.mu.Unlock()
 	go func() {
-		t := time.NewTicker(15 * time.Second)
+		t := time.NewTicker(30 * time.Second)
 		defer t.Stop()
 		for {
 			select {

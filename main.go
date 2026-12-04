@@ -45,6 +45,10 @@ func main() {
 		cmdPeers()
 	case "probe":
 		cmdProbe(os.Args[2:])
+	case "mount":
+		cmdMount(os.Args[2:])
+	case "umount":
+		cmdUnmount(os.Args[2:])
 	default:
 		usage()
 	}
@@ -63,6 +67,8 @@ func usage() {
   etf up    --name 网络名 --secret 密码                        仅组网，不传文件
   etf peers                                                    查看虚拟网在线节点
   etf probe                                                    共享节点测速
+  etf mount  -to <虚拟IP:端口> [-pass 密码]                     挂载远端共享为本地磁盘
+  etf umount [-drive Z]                                        卸载挂载的共享磁盘
 
   可选参数：
     --nodes host:port,host:port   追加自定义节点（自建共享节点），与内置免费节点一起参与筛选

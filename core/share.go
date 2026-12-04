@@ -3,7 +3,9 @@
 package core
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -11,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"golang.org/x/net/webdav"
 )
@@ -170,28 +173,51 @@ func MountRemote(hostPort, password, drive string, logf func(string, ...any)) (s
 			Host:   net.JoinHostPort(host, port),
 			Path:   "/",
 		}
-		// 已挂载则跳过 osascript mount，避免重复挂载触发 -5014 错误
-		if mp, _ := findWebdavMount(); mp != "" {
-			say("[挂载] 检测到已挂载的 WebDAV 卷，跳过重复挂载")
-		} else {
-			out, err := runCmd("osascript", "-e", fmt.Sprintf(`mount volume "%s"`, u.String()))
-			if err != nil {
-				return "", fmt.Errorf("%v: %s", err, tailLine(out))
-			}
-		}
-		// macOS 默认用 IP 作卷名，改成可读名称（失败只记日志，不影响挂载）
-		renameWebDAVMount("etf 快传", say)
-		// macOS 默认不在桌面显示网络服务器卷，用户会误以为没挂上；
-		// 开启后桌面立即可见「etf 快传」磁盘图标
-		ensureDesktopMountVisible(say)
-		// 关键：通过 osascript 挂载的 WebDAV 卷，Finder 有时不会自动纳入侧边栏「位置」，
-		// open 一下挂载点可强制 Finder 识别并在侧边栏/桌面显示（无需完全磁盘访问权限）。
-		mp, _ := findWebdavMount()
-		revealWebDAVMount(mp, say)
+		// 1. 先清理 mount 表里残留的僵尸卷：它们对应的 /Volumes 目录已消失，
+		//    只比对 mount 输出会误判「已挂载」而跳过真实挂载，用户看不到任何盘。
+		cleanStaleWebdavMounts(say)
+		// 2. 已有可用的卷则复用，避免重复挂载触发 -5014
+		mp := findAliveWebdavMount()
 		if mp != "" {
-			return fmt.Sprintf("已挂载 %s ← %s（已在 Finder 中显示）", mp, httpURL), nil
+			say("[挂载] 检测到可用的 WebDAV 卷 %s，直接复用", mp)
+		} else {
+			// 用 osascript 的 Standard Additions 挂载：不需要「控制其他 App」的
+			// 自动化授权，不会弹权限框；让 Finder 代挂虽然侧边栏更友好，但首次
+			// 会弹「etf 想控制 Finder」，用户不点就永久卡住，代价太大。
+			out, e := runCmdTimeout(25*time.Second, "osascript", "-e",
+				fmt.Sprintf(`mount volume "%s"`, u.String()))
+			if e != nil {
+				return "", fmt.Errorf("%v: %s", e, tailLine(out))
+			}
+			mp = waitWebdavMount(12 * time.Second)
 		}
-		return fmt.Sprintf("已挂载 ← %s（请在 Finder 侧边栏查看）", httpURL), nil
+		if mp == "" {
+			return "", fmt.Errorf("挂载未生效：未发现可用的挂载卷（请确认对方共享已开启、端口可达，且网络密码正确）")
+		}
+		// 4. 校验卷是否真能读（TCC 权限、服务端异常都会让卷「在但不空」）
+		readable := true
+		if f, err := os.Open(mp); err != nil {
+			readable = false
+		} else {
+			if _, e := f.Readdirnames(1); e != nil && !errors.Is(e, io.EOF) {
+				readable = false
+			}
+			f.Close()
+		}
+		// 5. 改成可读名称（失败保留 IP 名，不影响使用）
+		if renamed := renameWebDAVMount("etf 快传", say); renamed != "" {
+			mp = renamed
+		}
+		// 6. 开启桌面显示网络盘 + 让 Finder 真正把窗口/侧边栏摆出来
+		ensureDesktopMountVisible(say)
+		shown := revealWebDAVMount(mp, say)
+		if !readable {
+			return mp, fmt.Errorf("已挂载 %s，但当前用户读不到内容（macOS 安全权限拦截，请在 系统设置→隐私与安全性→完全磁盘访问 中允许本程序）", mp)
+		}
+		if shown {
+			return fmt.Sprintf("已挂载 %s ← %s，已在 Finder 中打开", mp, httpURL), nil
+		}
+		return fmt.Sprintf("已挂载 %s ← %s（Finder 未响应，可在侧边栏「位置」查看）", mp, httpURL), nil
 	default:
 		return "", fmt.Errorf("当前系统请手动挂载: mkdir /mnt/etf && mount -t davfs %s /mnt/etf", httpURL)
 	}
@@ -212,10 +238,13 @@ func UnmountRemote(drive string, logf func(string, ...any)) (string, error) {
 		if mp == "" {
 			return "", fmt.Errorf("未发现 WebDAV 挂载")
 		}
-		out, err := runCmd("umount", mp)
-		if err != nil {
-			return "", fmt.Errorf("%v: %s", err, tailLine(out))
+		if out, err := runCmd("umount", mp); err != nil {
+			// 卷已失效时普通 umount 会失败，用强制卸载兜底
+			if out2, err2 := runCmdTimeout(8*time.Second, "diskutil", "unmount", "force", mp); err2 != nil {
+				return "", fmt.Errorf("%v: %s %s", err, tailLine(out), tailLine(out2))
+			}
 		}
+		_ = os.Remove(mp)
 		return mp + " 已卸载", nil
 	default:
 		return "", fmt.Errorf("请手动 umount")
@@ -245,8 +274,9 @@ func IsMounted(drive string) bool {
 		}
 		return false
 	case "darwin":
-		mp, _ := findWebdavMount()
-		return mp != ""
+		// 只有「目录真实存在」的卷才算已挂载，僵尸记录（mount 表残留、
+		// /Volumes 下目录已消失）不能算，否则界面永远停在「卸载」状态。
+		return findAliveWebdavMount() != ""
 	default:
 		return false
 	}

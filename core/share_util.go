@@ -2,11 +2,15 @@
 package core
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // runCmd: 执行命令返回合并输出（不抛 panic，供 GUI/CLI 复用）
@@ -14,6 +18,20 @@ func runCmd(name string, args ...string) (string, error) {
 	cmd := exec.Command(name, args...)
 	cmd.SysProcAttr = hideWindowAttr() // 避免弹出控制台黑窗口
 	out, err := cmd.CombinedOutput()
+	return strings.TrimSpace(string(out)), err
+}
+
+// runCmdTimeout: 带超时的命令执行。挂载类命令（osascript mount volume /
+// open 网络卷）在服务不可达时会无限阻塞，必须限时以免整个挂载流程卡死。
+func runCmdTimeout(d time.Duration, name string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), d)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.SysProcAttr = hideWindowAttr()
+	out, err := cmd.CombinedOutput()
+	if ctx.Err() == context.DeadlineExceeded {
+		return strings.TrimSpace(string(out)), fmt.Errorf("执行超时（%s）", d)
+	}
 	return strings.TrimSpace(string(out)), err
 }
 
@@ -52,20 +70,21 @@ func stringsMapDrive(drive string) string {
 // renameWebDAVMount: 把刚挂上的 WebDAV 卷改成可读名称（darwin）。
 // macOS 默认用 URL host（IP）作挂载点名，直接 rename 挂载点目录即可，
 // 实测 mount 表与 Finder 侧边栏都会跟随更新。失败不致命，只记日志。
-func renameWebDAVMount(name string, say func(string, ...any)) {
+// 返回改名后的挂载点（失败时返回原名）。
+func renameWebDAVMount(name string, say func(string, ...any)) string {
 	logf := func(f string, a ...any) {
 		if say != nil {
 			say(f, a...)
 		}
 	}
-	old, err := findWebdavMount()
-	if err != nil || old == "" {
+	old := findAliveWebdavMount()
+	if old == "" {
 		logf("[挂载] 未找到新挂载的 WebDAV 卷，跳过改名")
-		return
+		return ""
 	}
 	dst := filepath.Join("/Volumes", name)
 	if old == dst {
-		return
+		return dst
 	}
 	// 目标名已被上一次的 WebDAV 卷占用时，先卸载它再改名，
 	// 否则重复挂载会永远停在 IP 名
@@ -74,7 +93,7 @@ func renameWebDAVMount(name string, say func(string, ...any)) {
 			if mp == dst {
 				if out, e := runCmd("umount", dst); e != nil {
 					logf("[挂载] 旧同名卷卸载失败，跳过改名: %s", tailLine(out))
-					return
+					return old
 				}
 				logf("[挂载] 已卸载旧同名卷，准备改名")
 				break
@@ -84,7 +103,7 @@ func renameWebDAVMount(name string, say func(string, ...any)) {
 			// 卸载后 /Volumes 下常残留空目录，尝试清掉再改名
 			if e := os.Remove(dst); e != nil {
 				logf("[挂载] 目标名 %s 被占用且非空，跳过改名: %v", name, e)
-				return
+				return old
 			}
 		}
 	}
@@ -94,15 +113,16 @@ func renameWebDAVMount(name string, say func(string, ...any)) {
 		// （Finder 自身有该权限），成功后 mount 表与侧边栏都会跟随更新。
 		oldBase := filepath.Base(old)
 		script := fmt.Sprintf(`tell application "Finder" to set name of disk "%s" to "%s"`, oldBase, name)
-		if out, e := runCmd("osascript", "-e", script); e == nil {
+		if out, e := runCmdTimeout(6*time.Second, "osascript", "-e", script); e == nil {
 			logf("[挂载] 卷已通过 Finder 改名: %s → %s", oldBase, name)
-			return
+			return dst
 		} else {
-			logf("[挂载] 卷改名失败（Finder 也拒绝，卷以 IP 名显示不影响使用）: %s", tailLine(out))
+			logf("[挂载] 卷改名失败（Finder 也拒绝，卷以 %s 显示，不影响使用）: %s", oldBase, tailLine(out))
 		}
-		return
+		return old
 	}
 	logf("[挂载] 卷已改名: %s → %s", filepath.Base(old), name)
+	return dst
 }
 
 // ensureDesktopMountVisible: macOS 默认不在桌面显示网络服务器/WebDAV 卷
@@ -129,24 +149,118 @@ func ensureDesktopMountVisible(say func(string, ...any)) {
 	logf("[挂载] 已开启「桌面显示网络磁盘」并刷新 Finder")
 }
 
-// revealWebDAVMount: 用 Finder 打开挂载卷，强制它出现在侧边栏「位置」和桌面。
-// macOS 通过 osascript mount volume 挂载的 WebDAV 卷，Finder 有时不会自动
-// 刷进侧边栏（尤其卷名是裸 IP 时）；open 挂载点是系统认可的「用户访问」动作，
-// 不需要完全磁盘访问权限，能可靠唤醒 Finder 显示该卷。
-func revealWebDAVMount(mp string, say func(string, ...any)) {
+// revealWebDAVMount: 让 Finder 真正把卷「摆到用户眼前」。
+// 依次尝试三种方式，任一成功即返回：
+//  1. open <挂载点>（最轻，通常直接开窗口）
+//  2. open -a Finder <挂载点>
+//  3. Finder AppleScript reveal（Finder 自己发起，不受后台进程上下文影响）
+func revealWebDAVMount(mp string, say func(string, ...any)) bool {
 	logf := func(f string, a ...any) {
 		if say != nil {
 			say(f, a...)
 		}
 	}
 	if mp == "" {
-		return
+		return false
 	}
-	if out, err := runCmd("open", mp); err != nil {
-		logf("[挂载] Finder 显示卷失败（卷已挂载，可手动打开）: %s", tailLine(out))
-		return
+	if out, err := runCmdTimeout(10*time.Second, "open", mp); err == nil {
+		logf("[挂载] 已在 Finder 中打开挂载卷 %s", mp)
+		return true
+	} else {
+		logf("[挂载] open 打开卷失败: %s", tailLine(out))
 	}
-	logf("[挂载] 已在 Finder 中打开挂载卷（侧边栏/桌面应可见）")
+	if out, err := runCmdTimeout(10*time.Second, "open", "-a", "Finder", mp); err == nil {
+		logf("[挂载] 已用 Finder 打开挂载卷 %s", mp)
+		return true
+	} else {
+		logf("[挂载] Finder 打开卷失败: %s", tailLine(out))
+	}
+	script := fmt.Sprintf(`tell application "Finder" to reveal (POSIX file "%s")`, mp)
+	if out, err := runCmdTimeout(10*time.Second, "osascript", "-e", script); err == nil {
+		logf("[挂载] Finder 已定位到挂载卷 %s", mp)
+		return true
+	} else {
+		logf("[挂载] 卷已挂载但 Finder 未响应（可在 Finder 侧边栏手动查看）: %s", tailLine(out))
+	}
+	return false
+}
+
+// webdavMountAlive: 挂载点是否真实可用。
+// 只比对 mount 表输出不够：NetFS 断开后 mount 条目与 /Volumes 下的目录都还
+// 在，但卷已经读不了（open 报 does not exist / readdir 报 Permission denied）。
+// 这种「僵尸卷」会让程序误判为「已挂载」而跳过真实挂载 —— 用户点挂载后
+// 界面提示成功，Finder 里却什么都没有。因此必须真的读一次目录。
+func webdavMountAlive(mp string) bool {
+	if mp == "" {
+		return false
+	}
+	st, err := os.Stat(mp)
+	if err != nil || !st.IsDir() {
+		return false
+	}
+	f, err := os.Open(mp)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	_, err = f.Readdirnames(1)
+	return err == nil || errors.Is(err, io.EOF)
+}
+
+// findAliveWebdavMount: 返回第一个真实存在的 WebDAV 挂载点
+func findAliveWebdavMount() string {
+	for _, mp := range findAllWebdavMounts() {
+		if webdavMountAlive(mp) {
+			return mp
+		}
+	}
+	return ""
+}
+
+// cleanStaleWebdavMounts: 清理 mount 表里已失效的 WebDAV 僵尸挂载。
+// 不清理的话，重复点挂载会一直被「检测到已挂载」挡住。
+func cleanStaleWebdavMounts(say func(string, ...any)) {
+	logf := func(f string, a ...any) {
+		if say != nil {
+			say(f, a...)
+		}
+	}
+	for _, mp := range findAllWebdavMounts() {
+		if webdavMountAlive(mp) {
+			continue
+		}
+		done := false
+		if out, err := runCmdTimeout(8*time.Second, "diskutil", "unmount", "force", mp); err == nil {
+			done = true
+			_ = out
+		} else if out2, err2 := runCmdTimeout(8*time.Second, "umount", "-f", mp); err2 == nil {
+			done = true
+			_ = out2
+		}
+		// /Volumes 下残留的空目录也一并清掉，避免下次挂载到同名点失败
+		if st, err := os.Lstat(mp); err == nil && st.IsDir() {
+			_ = os.Remove(mp)
+		}
+		if done {
+			logf("[挂载] 已清理失效的旧挂载记录 %s", mp)
+		} else {
+			logf("[挂载] 失效挂载 %s 清理失败（继续尝试挂载）", mp)
+		}
+	}
+}
+
+// waitWebdavMount: 等待新挂载卷出现并可用（NetFS 挂载是异步的）
+func waitWebdavMount(timeout time.Duration) string {
+	deadline := time.Now().Add(timeout)
+	for {
+		if mp := findAliveWebdavMount(); mp != "" {
+			return mp
+		}
+		if time.Now().After(deadline) {
+			return ""
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
 }
 
 // findWebdavMount: 查找本机第一个 WebDAV 挂载点（darwin 卸载用）

@@ -283,7 +283,9 @@ func main() {
 		}
 	})
 
-	g.logf("提示: macOS/Linux 需用 sudo 运行。接收目录: %s", dlDirOf())
+	// 不再提示 sudo：v1.0.17 起 GUI 一律以登录用户身份运行，
+	// 需要 root 的组网步骤会自己弹一次系统授权（弹框里会要求输入密码）
+	g.logf("提示: 首次连接网络时系统会请求授权（用于建立虚拟网卡）。接收目录: %s", dlDirOf())
 	g.logf("提示: 点窗口关闭按钮会缩到%s，仍在后台接收文件；点%s图标可重新打开。", trayLabel, trayLabel)
 
 	// 系统托盘（macOS 菜单栏）：关窗口不退出

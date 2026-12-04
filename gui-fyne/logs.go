@@ -14,9 +14,10 @@ import (
 )
 
 var (
-	logFile    *os.File
-	logDay     string
-	logFileDir string
+	logFile     *os.File
+	logDay      string
+	logFileDir  string
+	logFileName string // 当天日志文件名（可能是 etf-YYYYMMDD.log 或 -user 变体）
 )
 
 // logDirName: 返回日志目录（并记录到包变量）
@@ -77,8 +78,17 @@ func rotateLog() {
 	f, err := os.OpenFile(filepath.Join(logDirName(), "etf-"+day+".log"),
 		os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 	if err != nil {
+		// 当天日志文件被别的身份创建（典型：旧版 sudo/root 运行留下的 root:root 文件），
+		// 同目录另起一个 -user 后缀的文件，保证日志仍落在「打开日志文件夹」能看到的位置。
+		if f2, err2 := os.OpenFile(filepath.Join(logDirName(), "etf-"+day+"-user.log"),
+			os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644); err2 == nil {
+			logFile = f2
+			logDay = day
+			logFileName = "etf-" + day + "-user.log"
+			return
+		}
 		logFile = nil
-		// 日志目录不可写（典型原因：曾用 sudo 运行导致目录变 root 属主）。
+		// 日志目录整体不可写（典型原因：曾用 sudo 运行导致目录变 root 属主）。
 		// 自愈：改用可写的回退目录，保证日志不静默丢失。
 		if alt := fallbackLogDir(err); alt != "" {
 			logFileDir = alt
@@ -87,12 +97,14 @@ func rotateLog() {
 				os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644); err2 == nil {
 				logFile = f2
 				logDay = day
+				logFileName = "etf-" + day + ".log"
 			}
 		}
 		return
 	}
 	logFile = f
 	logDay = day
+	logFileName = "etf-" + day + ".log"
 }
 
 // fallbackLogDir: 主日志目录不可写时，返回备用目录（含失败原因说明文件）
@@ -124,8 +136,8 @@ func writeLog(msg string) {
 
 // logFilePathOf: 当天日志文件完整路径（可能为空）
 func logFilePathOf() string {
-	if logFile == nil {
+	if logFile == nil || logFileName == "" {
 		return ""
 	}
-	return filepath.Join(logDirName(), "etf-"+logDay+".log")
+	return filepath.Join(logDirName(), logFileName)
 }

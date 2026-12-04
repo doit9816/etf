@@ -394,14 +394,17 @@ func main() {
 				g.logf("[网络] 自动连接失败: %v", err)
 				return
 			}
-			g.refreshPeers()
-			// 上次开着共享：自动恢复，避免重启后挂载盘悄悄失效
+			// 上次开着共享：先恢复共享，再扫描设备。
+			// 顺序关键——refreshPeers 要扫整个 /24 网段（耗时数十秒到几分钟），
+			// 排在它后面会让共享迟迟不生效，对方挂载一路报"找不到网络路径"。
 			if cfg.ShareOn && cfg.ShareDir != "" {
 				g.logf("[共享] 检测到共享开关开启，自动恢复…")
 				g.mw.Synchronize(func() { g.onShareToggle() })
 			} else {
 				g.logf("[共享] 未自动恢复 share_on=%v share_dir=%q", cfg.ShareOn, cfg.ShareDir)
 			}
+			time.Sleep(2 * time.Second) // 让共享状态提示先落地，避免被「正在搜索设备」覆盖
+			g.refreshPeers()
 		}()
 	}
 

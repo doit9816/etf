@@ -125,12 +125,14 @@ type etfGUI struct {
 	exiting       bool
 	trayHintShown bool
 
-	mu       sync.Mutex
-	busy     bool
-	scanning bool
-	peers    []core.PeerInfo
-	receiver *core.ReceiveListener
-	localVIP string
+	mu        sync.Mutex
+	busy      bool
+	scanning  bool
+	peers     []core.PeerInfo
+	receiver  *core.ReceiveListener
+	localVIP  string
+	pollDone  chan struct{} // 关闭即停止设备自动刷新轮询
+	pollStart bool          // 防止重复启动轮询协程
 }
 
 func (g *etfGUI) logf(format string, a ...any) {
@@ -405,6 +407,7 @@ func main() {
 			}
 			time.Sleep(2 * time.Second) // 让共享状态提示先落地，避免被「正在搜索设备」覆盖
 			g.refreshPeers()
+			g.startPolling() // 之后转入 15 秒轻量轮询，新设备上线自动进列表
 		}()
 	}
 
@@ -534,6 +537,8 @@ func (g *etfGUI) onDisconnect() {
 		g.peers = nil
 		g.mu.Unlock()
 
+		g.stopPolling()
+
 		if rl != nil {
 			rl.Stop()
 		}
@@ -652,6 +657,123 @@ func displayOf(p core.PeerInfo) string {
 		return fmt.Sprintf("%s (%s)", p.Host, p.IP)
 	}
 	return p.IP
+}
+
+/* ---------------- 设备自动刷新轮询 ---------------- */
+
+// startPolling: 连接成功后启动设备自动刷新（每 15 秒一次轻量轮询）。
+// 让后来上线的设备不用手动点「刷新」就自动出现在列表里。
+func (g *etfGUI) startPolling() {
+	g.mu.Lock()
+	if g.pollStart {
+		g.mu.Unlock()
+		return
+	}
+	g.pollStart = true
+	g.pollDone = make(chan struct{})
+	done := g.pollDone
+	g.mu.Unlock()
+	go func() {
+		t := time.NewTicker(15 * time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-t.C:
+				g.pollOnce()
+			}
+		}
+	}()
+}
+
+// stopPolling: 断开网络时停止轮询
+func (g *etfGUI) stopPolling() {
+	g.mu.Lock()
+	if g.pollStart && g.pollDone != nil {
+		close(g.pollDone)
+	}
+	g.pollStart = false
+	g.mu.Unlock()
+}
+
+// pollOnce: 一轮轻量发现 + 差异更新。列表没变就不动 UI，
+// 变了也保留用户当前填写的目标（除非那台设备已下线）。
+func (g *etfGUI) pollOnce() {
+	g.mu.Lock()
+	if g.scanning {
+		g.mu.Unlock()
+		return
+	}
+	g.scanning = true
+	vip := g.localVIP
+	g.mu.Unlock()
+	if vip == "" {
+		g.mu.Lock()
+		g.scanning = false
+		g.mu.Unlock()
+		return
+	}
+
+	// 注意：Synchronize 是异步投递，要拿 UI 线程里的值必须经 channel 阻塞等待，
+	// 否则读到的永远是零值（同 syncMountBtns 的修法）
+	selCh := make(chan string, 1)
+	g.mw.Synchronize(func() { selCh <- g.peerCB.Text() })
+	prevSel := <-selCh
+
+	peers := core.PollPeers(vip, defaultPort)
+
+	g.mu.Lock()
+	g.scanning = false
+	if !peersEqual(g.peers, peers) {
+		g.peers = peers
+	} else {
+		g.mu.Unlock()
+		return
+	}
+	prevSelValid := false
+	var items []string
+	for _, p := range peers {
+		items = append(items, displayOf(p))
+		if displayOf(p) == prevSel {
+			prevSelValid = true
+		}
+	}
+	g.mu.Unlock()
+
+	g.mw.Synchronize(func() {
+		g.peerCB.SetModel(items)
+		g.mountCB.SetModel(items)
+		if prevSelValid {
+			g.peerCB.SetText(prevSel)
+			g.mountCB.SetText(prevSel)
+		} else {
+			clearCombo(g.peerCB)
+			clearCombo(g.mountCB)
+			if len(items) == 1 {
+				selectCombo(g.peerCB, 0, items[0])
+				selectCombo(g.mountCB, 0, items[0])
+			} else if len(peers) > 1 {
+				g.logf("[发现] 设备列表已更新，共 %d 台，请重新选择目标", len(peers))
+			}
+		}
+	})
+	if len(peers) > 0 {
+		g.logf("[发现] 自动刷新: %d 台设备在线", len(peers))
+	}
+}
+
+// peersEqual: 判断两份设备列表是否一致（按 IP+Port 比对，主机名变化不触发刷新）
+func peersEqual(a, b []core.PeerInfo) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].IP != b[i].IP || a[i].Port != b[i].Port {
+			return false
+		}
+	}
+	return true
 }
 
 // peerAddr: 从下拉框选中的显示文本解析出 IP:端口
@@ -849,6 +971,7 @@ func (g *etfGUI) onConnectOnly() {
 			return
 		}
 		g.refreshPeersAsync()
+		g.startPolling()
 	}()
 }
 
@@ -880,6 +1003,7 @@ func (g *etfGUI) onRefresh() {
 				return
 			}
 			g.refreshPeersAsync()
+			g.startPolling()
 		}()
 		return
 	}

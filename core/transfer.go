@@ -244,6 +244,74 @@ func sortPeers(p []PeerInfo) {
 	sort.Slice(p, func(a, b int) bool { return p[a].IP < p[b].IP })
 }
 
+// subnetCandidates: 生成 /24 网段内除本机外的全部候选 IP（外部核心模式兜底）
+func subnetCandidates(selfIP string) []PeerInfo {
+	ip := net.ParseIP(selfIP).To4()
+	if ip == nil {
+		return nil
+	}
+	base := binary.BigEndian.Uint32(ip)
+	base &^= 0xff
+	self := binary.BigEndian.Uint32(ip)
+	var out []PeerInfo
+	for i := uint32(1); i <= 254; i++ {
+		idx := base | i
+		if idx == self {
+			continue
+		}
+		ipb := make(net.IP, 4)
+		binary.BigEndian.PutUint32(ipb, idx)
+		out = append(out, PeerInfo{IP: ipb.String()})
+	}
+	return out
+}
+
+// PollPeers: 周期性轻量发现设备（GUI 定时刷新用，与全量扫描 DiscoverPeers 相比）。
+//   - DLL 模式：直接读实例路由表拿候选（瞬时），不等待路由同步重试；
+//   - 外部核心模式：快扫 /24（短超时 + 高并发，一轮约数秒）。
+//
+// 对每个候选做短超时握手，只返回确认在线的设备；host 为空时沿用候选已知主机名。
+// 适合每 10~20 秒调用一次，让新上线的设备自动出现在设备列表里。
+func PollPeers(selfIP, port string) []PeerInfo {
+	var cands []PeerInfo
+	if len(InstanceInfos()) > 0 {
+		cands = peersFromRoutes(selfIP)
+	} else {
+		cands = subnetCandidates(selfIP)
+	}
+	if len(cands) == 0 {
+		return nil
+	}
+	known := map[string]string{}
+	for _, c := range cands {
+		if c.Host != "" {
+			known[c.IP] = c.Host
+		}
+	}
+
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 32)
+	var out []PeerInfo
+	for _, c := range cands {
+		c := c
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			if pi, ok := probeDiscoverHandshakeFast(c.IP, port); ok {
+				mu.Lock()
+				out = append(out, pi)
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	sortPeers(out)
+	return out
+}
+
 // isLocalIP: 判断 IP 是否属于本机任一网卡（含所有虚拟网卡）。
 // 本机可能同时存在多个 etf/easytier 虚拟网卡，各自拿到不同虚拟 IP；
 // 若候选 IP 是本机地址，连它必然命中本机的 0.0.0.0 监听（即自己），需排除。
@@ -266,16 +334,27 @@ func isLocalIP(cand string) bool {
 
 // probeDiscoverHandshake: 对单个候选节点做发现握手，确认 etf receive 在运行
 func probeDiscoverHandshake(cand, port string) (PeerInfo, bool) {
+	return probeDiscoverHandshakeTO(cand, port, 3*time.Second, 2*time.Second)
+}
+
+// probeDiscoverHandshakeFast: 短超时版，供周期轮询使用。
+// 虚拟网内在线设备握手往返通常 <100ms；离线候选越快跳过越好，
+// 否则一轮轮询会被大量不存在的 IP 拖长数秒。
+func probeDiscoverHandshakeFast(cand, port string) (PeerInfo, bool) {
+	return probeDiscoverHandshakeTO(cand, port, 800*time.Millisecond, 1*time.Second)
+}
+
+func probeDiscoverHandshakeTO(cand, port string, dialTO, respTO time.Duration) (PeerInfo, bool) {
 	// 候选是本机的某个虚拟 IP → 连它只会命中自己，直接跳过
 	if isLocalIP(cand) {
 		return PeerInfo{}, false
 	}
-	conn, err := net.DialTimeout("tcp", net.JoinHostPort(cand, port), 3*time.Second)
+	conn, err := net.DialTimeout("tcp", net.JoinHostPort(cand, port), dialTO)
 	if err != nil {
 		return PeerInfo{}, false
 	}
 	defer conn.Close()
-	conn.SetDeadline(time.Now().Add(2 * time.Second))
+	conn.SetDeadline(time.Now().Add(respTO))
 	hb, _ := json.Marshal(header{Op: "discover"})
 	w := bufio.NewWriter(conn)
 	w.WriteString(magic)

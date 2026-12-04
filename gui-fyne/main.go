@@ -112,12 +112,14 @@ type fyneGUI struct {
 	exitOnClose   bool
 	shareOn       bool
 
-	mu       sync.Mutex
-	busy     bool
-	scanning bool
-	peers    []core.PeerInfo
-	receiver *core.ReceiveListener
-	localVIP string
+	mu        sync.Mutex
+	busy      bool
+	scanning  bool
+	peers     []core.PeerInfo
+	receiver  *core.ReceiveListener
+	localVIP  string
+	pollDone  chan struct{} // 关闭即停止设备自动刷新轮询
+	pollStart bool          // 防止重复启动轮询协程
 }
 
 // ui: 把 UI 更新调度到主线程（后台协程也安全）
@@ -323,6 +325,7 @@ func main() {
 			go func() {
 				time.Sleep(2 * time.Second)
 				g.refreshPeersAsync()
+				g.startPolling() // 之后转入 15 秒轻量轮询，新设备上线自动进列表
 			}()
 		}()
 	}
@@ -428,6 +431,8 @@ func (g *fyneGUI) onDisconnect() {
 		g.peers = nil
 		g.mu.Unlock()
 
+		g.stopPolling()
+
 		if rl != nil {
 			rl.Stop()
 		}
@@ -519,6 +524,120 @@ func displayOf(p core.PeerInfo) string {
 		return fmt.Sprintf("%s (%s)", p.Host, p.IP)
 	}
 	return p.IP
+}
+
+/* ---------------- 设备自动刷新轮询 ---------------- */
+
+// startPolling: 连接成功后启动设备自动刷新（每 15 秒一次轻量轮询）。
+// 让后来上线的设备不用手动点「刷新」就自动出现在列表里。
+func (g *fyneGUI) startPolling() {
+	g.mu.Lock()
+	if g.pollStart {
+		g.mu.Unlock()
+		return
+	}
+	g.pollStart = true
+	g.pollDone = make(chan struct{})
+	done := g.pollDone
+	g.mu.Unlock()
+	go func() {
+		t := time.NewTicker(15 * time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-t.C:
+				g.pollOnce()
+			}
+		}
+	}()
+}
+
+// stopPolling: 断开网络时停止轮询
+func (g *fyneGUI) stopPolling() {
+	g.mu.Lock()
+	if g.pollStart && g.pollDone != nil {
+		close(g.pollDone)
+	}
+	g.pollStart = false
+	g.mu.Unlock()
+}
+
+// pollOnce: 一轮轻量发现 + 差异更新。列表没变就不动 UI，
+// 变了也保留用户当前选中的目标（除非那台设备已下线）。
+func (g *fyneGUI) pollOnce() {
+	g.mu.Lock()
+	if g.scanning {
+		g.mu.Unlock()
+		return
+	}
+	g.scanning = true
+	vip := g.localVIP
+	prevSel := g.peerSel.Selected
+	g.mu.Unlock()
+	if vip == "" {
+		g.mu.Lock()
+		g.scanning = false
+		g.mu.Unlock()
+		return
+	}
+
+	peers := core.PollPeers(vip, defaultPort)
+
+	g.mu.Lock()
+	g.scanning = false
+	if !peersEqual(g.peers, peers) {
+		g.peers = peers
+	} else {
+		g.mu.Unlock()
+		return
+	}
+	prevSelValid := false
+	var items []string
+	for _, p := range peers {
+		items = append(items, displayOf(p))
+		if displayOf(p) == prevSel {
+			prevSelValid = true
+		}
+	}
+	g.mu.Unlock()
+
+	g.ui(func() {
+		g.peerSel.Options = items
+		g.mountSel.Options = items
+		g.peerSel.Refresh()
+		g.mountSel.Refresh()
+		if prevSelValid {
+			g.peerSel.SetSelected(prevSel)
+			g.mountSel.SetSelected(prevSel)
+		} else {
+			g.peerSel.ClearSelected()
+			g.mountSel.ClearSelected()
+			if len(items) == 1 {
+				g.peerSel.SetSelected(items[0])
+				g.mountSel.SetSelected(items[0])
+			} else if len(peers) > 1 {
+				g.logf("[发现] 设备列表已更新，共 %d 台，请重新选择目标", len(peers))
+			}
+		}
+	})
+	if len(peers) > 0 {
+		g.logf("[发现] 自动刷新: %d 台设备在线", len(peers))
+	}
+}
+
+// peersEqual: 判断两份设备列表是否一致（按 IP+Port 比对，主机名变化不触发刷新）
+func peersEqual(a, b []core.PeerInfo) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].IP != b[i].IP || a[i].Port != b[i].Port {
+			return false
+		}
+	}
+	return true
 }
 
 // peerAddr: 从下拉框选中项解析 IP:端口
@@ -707,6 +826,7 @@ func (g *fyneGUI) onConnectOnly() {
 			return
 		}
 		g.refreshPeersAsync()
+		g.startPolling()
 	}()
 }
 
@@ -737,6 +857,7 @@ func (g *fyneGUI) onRefresh() {
 				return
 			}
 			g.refreshPeersAsync()
+			g.startPolling()
 		}()
 		return
 	}

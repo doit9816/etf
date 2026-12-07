@@ -249,20 +249,29 @@ func (o *overlayState) finish() {
 	var bi win.BITMAPINFOHEADER
 	bi.BiSize = uint32(unsafe.Sizeof(bi))
 	bi.BiWidth = int32(rw)
-	bi.BiHeight = int32(-rh)
+	bi.BiHeight = int32(-rh) // top-down：与标注编辑器 bgra 布局一致
 	bi.BiPlanes = 1
 	bi.BiBitCount = 32
 	bi.BiCompression = win.BI_RGB
 	var info win.BITMAPINFO
 	info.BmiHeader = bi
-	buf := make([]byte, rw*rh*4)
-	cbmp := win.CreateCompatibleBitmap(o.memDC, int32(rw), int32(rh))
-	old := win.SelectObject(cDC, win.HGDIOBJ(cbmp))
+	// 用 CreateDIBSection 直接拿像素缓冲，绕开 GetDIBits。
+	// GetDIBits 在 CreateCompatibleBitmap(DDB) 上于部分驱动/色深组合会返回 0，
+	// buffer 保持全黑 → 截出来的选区全黑（本机实测复现：DDB ret=0，DIBSection 正常）。
+	var bits unsafe.Pointer
+	dib := win.CreateDIBSection(cDC, &info.BmiHeader, win.DIB_RGB_COLORS, &bits, 0, 0)
+	if dib == 0 || bits == nil {
+		win.DeleteDC(cDC)
+		o.ok = false
+		return
+	}
+	old := win.SelectObject(cDC, win.HGDIOBJ(dib))
 	// 选区是屏幕绝对坐标，memDC 从虚拟屏原点(vx,vy)抓的，必须换算成相对坐标
 	win.BitBlt(cDC, 0, 0, int32(rw), int32(rh), o.memDC, l-o.vx, t-o.vy, win.SRCCOPY)
-	win.GetDIBits(cDC, cbmp, 0, uint32(rh), &buf[0], &info, win.DIB_RGB_COLORS)
+	buf := make([]byte, rw*rh*4)
+	copy(buf, unsafe.Slice((*byte)(bits), rw*rh*4))
 	win.SelectObject(cDC, old)
-	win.DeleteObject(win.HGDIOBJ(cbmp))
+	win.DeleteObject(win.HGDIOBJ(dib))
 	win.DeleteDC(cDC)
 	o.res = &shotSel{bgra: buf, w: int(rw), h: int(rh), sx: l, sy: t, hasPos: true}
 	o.ok = true

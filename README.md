@@ -3,7 +3,8 @@
 [![build](https://github.com/doit9816/etf/actions/workflows/build.yml/badge.svg)](https://github.com/doit9816/etf/actions/workflows/build.yml)
 
 跨网络文件互传 + 磁盘共享工具。两端填同一个「文件接收码」即可组网，之后可以拖文件互传、
-把本机目录发布成 WebDAV 网络磁盘、或者挂载对方的目录成本地盘符；Windows 版还带截屏贴图。
+把本机目录发布成 WebDAV 网络磁盘、或者挂载对方的目录成本地盘符；Windows 版还带截屏贴图，
+Windows / macOS 版支持剪贴板文字与图片多设备同步。
 
 ## 目录结构
 
@@ -66,6 +67,7 @@ cd gui-fyne && go build -o etf-gui .
   在构建时从 [EasyTier 官方 release](https://github.com/EasyTier/EasyTier/releases) 下载并改名。
   本地打包前若 `build/core264/` 为空，同样可先跑一次这个脚本。
 - 接收码只决定「房间」，秘钥内置默认值，两端一致即可互通。
+- 剪贴板同步当前支持 Windows / macOS（文字 + 图片），Linux 版暂未接入。
 - Windows 端 GUI 建议以管理员身份运行（创建虚拟网卡需要权限）。
 - macOS 首次截屏需在「系统设置 → 隐私与安全性 → 屏幕录制」里勾选 etf-gui 并重启程序。
 

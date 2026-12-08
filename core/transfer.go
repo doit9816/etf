@@ -30,6 +30,16 @@ type fileInfo struct {
 type header struct {
 	Op    string     `json:"op"`
 	Files []fileInfo `json:"files"`
+	Clip  *clipData  `json:"clip,omitempty"` // 剪贴板同步消息
+}
+
+// clipData: 剪贴板同步负载。Kind: "text" | "image"；Data 为文本 UTF-8 或 PNG 字节；
+// From 为本机指纹，接收端据此抑制回环广播；Seq 为递增序号，用于识别同一份内容。
+type clipData struct {
+	Kind string `json:"kind"`
+	Data []byte `json:"data"`
+	From string `json:"from"`
+	Seq  int64  `json:"seq"`
 }
 
 // SendProgress: 发送进度回调数据（DoneFile=true 表示该文件传完）
@@ -482,6 +492,12 @@ func handleConn(conn net.Conn, outDir string, say func(string, ...any)) {
 	}
 	var h header
 	if err := json.Unmarshal(hb, &h); err != nil {
+		return
+	}
+
+	// 剪贴板同步：收到后写入本机剪贴板并关闭（不回 ACK，fire-and-forget）
+	if h.Op == "clip" && h.Clip != nil {
+		handleClipReceived(h.Clip)
 		return
 	}
 

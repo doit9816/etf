@@ -51,6 +51,8 @@ type guiConfig struct {
 	HotPin      string `json:"hot_pin,omitempty"`
 	HotPinsHide string `json:"hot_pins_hide,omitempty"`
 	HotDisabled bool   `json:"hot_disabled,omitempty"`
+
+	ClipSync bool `json:"clip_sync,omitempty"` // 剪贴板同步开关：重启后自动恢复
 }
 
 func cfgPath() string {
@@ -101,6 +103,11 @@ type fyneGUI struct {
 	mountBtn     *widget.Button
 	unmountBtn   *widget.Button
 	shareSrv     *core.ShareServer
+
+	// 剪贴板同步
+	clipSyncCB  *widget.Check
+	clipSync    *core.ClipSync
+	clipUIReady bool // 界面初始化完成后才响应勾选回调
 
 	// 截屏贴图
 	sm         *shotMgr
@@ -293,9 +300,30 @@ func main() {
 		g.mountSel.Selected = cfg.MountTarget // 恢复上次选择（刷新设备后会自动校正）
 	}
 
+	clipSupported := runtime.GOOS == "darwin" || runtime.GOOS == "windows"
+	g.clipSyncCB = widget.NewCheck("开启剪贴板同步（需先连接网络）", func(on bool) { g.onClipSyncToggle() })
+	if clipSupported {
+		g.clipSyncCB.SetChecked(cfg.ClipSync) // 触发回调，但 clipUIReady=false 时不处理
+	} else {
+		g.clipSyncCB.SetChecked(false)
+		g.clipSyncCB.Disable() // Linux 等平台尚未接入剪贴板读写，禁用开关避免误开
+	}
+	g.clipUIReady = true
+	clipDesc := "开启后：本机复制的文字或图片会自动发给所有在线设备；\n收到对方复制的内容会自动写入本机剪贴板，直接粘贴即可。"
+	if !clipSupported {
+		clipDesc = "当前平台暂不支持剪贴板同步（Windows / macOS 可用）。"
+	}
+	tabClip := container.NewVBox(
+		g.clipSyncCB,
+		widget.NewLabel(clipDesc),
+		widget.NewSeparator(),
+		widget.NewLabel("提示：只同步文字和图片，不转发文件。"),
+	)
+
 	tabs := container.NewAppTabs(
 		container.NewTabItem("文件互传", tabFile),
 		container.NewTabItem("磁盘共享", tabShare),
+		container.NewTabItem("剪贴板同步", tabClip),
 		container.NewTabItem("截屏贴图", g.buildShotTab(cfg)),
 	)
 
@@ -357,6 +385,11 @@ func main() {
 				g.onShareToggle()
 			} else {
 				g.logf("[共享] 未自动恢复 share_on=%v share_dir=%q", cfg.ShareOn, cfg.ShareDir)
+			}
+			// 上次开着剪贴板同步：自动恢复（此时已连网）
+			if cfg.ClipSync && clipSupported {
+				g.logf("[剪贴板] 检测到同步开关开启，自动恢复…")
+				g.applyClipSync(true)
 			}
 			// 扫描放最后、且延后 2 秒：避免它立刻用「正在搜索设备」覆盖共享状态提示
 			go func() {
@@ -469,6 +502,7 @@ func (g *fyneGUI) onDisconnect() {
 		g.mu.Unlock()
 
 		g.stopPolling()
+		g.stopClipSync() // 断开网络时停止剪贴板同步（勾选状态保留，重连后自动恢复）
 
 		if rl != nil {
 			rl.Stop()
@@ -992,6 +1026,9 @@ func (g *fyneGUI) currentCfg() guiConfig {
 	}
 	c.ExitOnClose = g.exitOnClose
 	c.ShareOn = g.shareOn
+	if g.clipSyncCB != nil {
+		c.ClipSync = g.clipSyncCB.Checked
+	}
 	return c
 }
 

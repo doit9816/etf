@@ -58,6 +58,7 @@ type guiConfig struct {
 	HotPinsHide string `json:"hot_pins_hide,omitempty"` // 显示/隐藏贴图（默认 Shift+F3）
 	HotDisabled bool   `json:"hot_disabled,omitempty"`  // 禁用全部热键
 	ShotDir     string `json:"shot_dir,omitempty"`      // 截图保存目录
+	ClipSync    bool   `json:"clip_sync,omitempty"`     // 剪贴板同步开关：重启后自动恢复
 }
 
 func cfgPath() string {
@@ -106,6 +107,10 @@ type etfGUI struct {
 	mountBtn     *walk.PushButton
 	unmountBtn   *walk.PushButton
 	shareSrv     *core.ShareServer
+
+	// 剪贴板同步
+	clipSyncCB *walk.CheckBox
+	clipSync   *core.ClipSync
 
 	// 截屏贴图
 	sm           *shotMgr
@@ -337,6 +342,18 @@ func main() {
 							},
 						},
 					},
+					{
+						Title: "剪贴板同步",
+						Content: Composite{
+							Layout: VBox{Margins: Margins{Left: 10, Top: 12, Right: 10, Bottom: 10}, Spacing: 12},
+							Children: []Widget{
+								CheckBox{AssignTo: &g.clipSyncCB, Text: "开启剪贴板同步（需先连接网络）", Checked: cfg.ClipSync, OnClicked: g.onClipSyncToggle},
+								Label{Text: "开启后：本机复制的文字或图片会自动发给所有在线设备；\n收到对方复制的内容会自动写入本机剪贴板，直接粘贴即可。"},
+								Label{Text: "提示：只同步文字和图片；剪贴板同步不会转发文件，也不会覆盖本机已复制且未变化的内容。"},
+								VSpacer{},
+							},
+						},
+					},
 					g.buildShotTab(cfg),
 				},
 			},
@@ -404,6 +421,16 @@ func main() {
 				g.mw.Synchronize(func() { g.onShareToggle() })
 			} else {
 				g.logf("[共享] 未自动恢复 share_on=%v share_dir=%q", cfg.ShareOn, cfg.ShareDir)
+			}
+			// 上次开着剪贴板同步：自动恢复（此时已连网， peers 由轮询逐步补齐）
+			if cfg.ClipSync {
+				g.logf("[剪贴板] 检测到同步开关开启，自动恢复…")
+				g.mw.Synchronize(func() {
+					if g.clipSyncCB != nil {
+						g.clipSyncCB.SetChecked(true)
+					}
+					g.applyClipSync(true)
+				})
 			}
 			time.Sleep(2 * time.Second) // 让共享状态提示先落地，避免被「正在搜索设备」覆盖
 			g.refreshPeers()
@@ -538,6 +565,7 @@ func (g *etfGUI) onDisconnect() {
 		g.mu.Unlock()
 
 		g.stopPolling()
+		g.stopClipSync() // 断开网络时停止剪贴板同步（开关勾选状态保留，重连后自动恢复）
 
 		if rl != nil {
 			rl.Stop()
@@ -1088,6 +1116,9 @@ func (g *etfGUI) currentCfg() guiConfig {
 	}
 	c.ExitOnClose = g.exitOnClose
 	c.ShareOn = g.shareOn
+	if g.clipSyncCB != nil {
+		c.ClipSync = g.clipSyncCB.Checked()
+	}
 	if g.shotDirLE != nil {
 		if d := strings.TrimSpace(g.shotDirLE.Text()); d != "" {
 			c.ShotDir = d

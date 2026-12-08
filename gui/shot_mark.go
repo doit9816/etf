@@ -395,10 +395,15 @@ func (ed *markEditor) paint() {
 	mkFillRect(hdc, win.RECT{Left: 0, Top: 0, Right: ed.winW, Bottom: ed.winH}, 32, 32, 36)
 	win.StretchBlt(hdc, ed.imgOffX, 0, ed.dispW, ed.dispH,
 		ed.memDC, 0, 0, int32(ed.w), int32(ed.h), win.SRCCOPY)
-	mkStrokeRect(hdc, win.RECT{Left: ed.imgOffX - 1, Top: -1, Right: ed.imgOffX + ed.dispW, Bottom: ed.dispH},
+	// 图片边框四边都要画出来：顶边用 0（原来 -1 落在客户区外被裁掉，顶部看着没边界）
+	mkStrokeRect(hdc, win.RECT{Left: ed.imgOffX - 1, Top: 0, Right: ed.imgOffX + ed.dispW, Bottom: ed.dispH},
 		70, 70, 78, 1)
 
 	ed.paintBar(hdc)
+
+	// 整个标注窗口外边框：深色背景贴着截图时边界不清，画一圈细线明确窗口范围
+	mkStrokeRect(hdc, win.RECT{Left: 0, Top: 0, Right: ed.winW, Bottom: ed.winH},
+		90, 90, 98, 1)
 }
 
 func (ed *markEditor) paintBar(hdc win.HDC) {

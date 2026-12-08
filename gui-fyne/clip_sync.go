@@ -1,4 +1,4 @@
-//go:build darwin
+//go:build darwin || linux
 
 // clip_sync.go - macOS GUI 剪贴板同步开关与调度
 package main

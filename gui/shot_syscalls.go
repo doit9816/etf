@@ -12,10 +12,11 @@ import (
 )
 
 const (
-	hfWS_EX_TOPMOST    = 0x00000008
-	hfWS_EX_TOOLWINDOW = 0x00000080
-	hfWS_EX_LAYERED    = 0x00080000
-	hfWS_POPUP         = 0x80000000
+	hfWS_EX_TOPMOST     = 0x00000008
+	hfWS_EX_TOOLWINDOW  = 0x00000080
+	hfWS_EX_LAYERED     = 0x00080000
+	hfWS_EX_COMPOSITED  = 0x02000000 // DWM 双缓冲合成：自绘窗口多步 GDI 绘制一次呈现，消除闪烁
+	hfWS_POPUP          = 0x80000000
 
 	hfMOD_ALT     = 0x1
 	hfMOD_CONTROL = 0x2

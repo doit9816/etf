@@ -184,27 +184,9 @@ func (m *shotMgr) runMarkEditor(src *shotSel, copyAfter bool) ([]byte, int, int,
 
 	ed.layoutButtons()
 
-	// 定位：贴近选区（Snipaste 同款），优先放右侧→下方→左侧，
-	// 都不够再退回虚拟屏居中。最后夹在虚拟屏范围内，避免整窗跑出屏幕。
-	gap := int32(12)
-	selRight := ed.selX + int32(ed.w)
-	selBottom := ed.selY + int32(ed.h)
-	x := selRight + gap // 选区右侧
-	y := ed.selY
-	if x+ed.winW > vx+vw {
-		// 右侧放不下：试正下方（对齐选区左边）
-		x = ed.selX
-		y = selBottom + gap
-		if y+ed.winH > vy+vh {
-			// 下方也放不下：放选区左侧
-			x = ed.selX - ed.winW - gap
-			y = ed.selY
-			if x < vx {
-				x = vx + (vw-ed.winW)/2 // 实在不行才居中
-				y = vy + (vh-ed.winH)/2
-			}
-		}
-	}
+	// 定位：直接在截图原位置显示——窗口左上角对齐选区左上角，
+	// 不弹到右侧/下方/左侧。仅在会跑出屏幕时做最小夹取。
+	x, y := ed.selX, ed.selY
 	if !ed.hasSel {
 		// 没有选区坐标（兼容旧调用）：居中
 		x = vx + (vw-ed.winW)/2
@@ -222,7 +204,9 @@ func (m *shotMgr) runMarkEditor(src *shotSel, copyAfter bool) ([]byte, int, int,
 	if y+ed.winH > vy+vh {
 		y = vy + vh - ed.winH
 	}
-	hwnd := win.CreateWindowEx(hfWS_EX_TOPMOST|hfWS_EX_TOOLWINDOW, cn, cn,
+	// WS_EX_COMPOSITED：标注窗口自绘（背景+图片+逐按钮工具栏）走 DWM 双缓冲，
+	// 一次呈现，消除弹出和绘制时"一闪一闪"。
+	hwnd := win.CreateWindowEx(hfWS_EX_TOPMOST|hfWS_EX_TOOLWINDOW|hfWS_EX_COMPOSITED, cn, cn,
 		hfWS_POPUP, x, y, ed.winW, ed.winH, 0, 0, hInst, nil)
 	if hwnd == 0 {
 		ed.release()
@@ -232,6 +216,9 @@ func (m *shotMgr) runMarkEditor(src *shotSel, copyAfter bool) ([]byte, int, int,
 	m.mark = ed
 	defer func() { m.mark = nil }()
 
+	// 先绘制首帧再显示，避免显示瞬间露白闪一下
+	win.InvalidateRect(hwnd, nil, false)
+	win.UpdateWindow(hwnd)
 	win.SetWindowPos(hwnd, win.HWND_TOPMOST, x, y, ed.winW, ed.winH, win.SWP_SHOWWINDOW)
 	win.SetForegroundWindow(hwnd)
 	win.SetFocus(hwnd)

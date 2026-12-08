@@ -143,17 +143,22 @@ func (m *shotMgr) runOverlay() (*shotSel, bool) {
 	win.ReleaseDC(0, screenDC)
 
 	cls, _ := syscall.UTF16PtrFromString("etf-shot-overlay")
-	hwnd := win.CreateWindowEx(hfWS_EX_TOPMOST|hfWS_EX_TOOLWINDOW, cls, cls,
+	// WS_EX_COMPOSITED：DWM 把 WM_PAINT 的多步 GDI 绘制合成到后台缓冲后一次呈现，
+	// 消除拖动选区/窗口显示时"一闪一闪"（自绘窗口直接画屏幕 DC 会捕获到中间态）。
+	hwnd := win.CreateWindowEx(hfWS_EX_TOPMOST|hfWS_EX_TOOLWINDOW|hfWS_EX_COMPOSITED, cls, cls,
 		hfWS_POPUP, vx, vy, vw, vh, 0, 0, hInst, nil)
 	if hwnd == 0 {
 		o.cleanupDC()
 		return nil, false
 	}
 	o.hwnd = hwnd
+	// 先绘制第一帧再显示：避免 SWP_SHOWWINDOW 后到首次 WM_PAINT 之间露出空白闪一下。
+	o.hadPaint = false
+	win.InvalidateRect(hwnd, nil, false)
+	win.UpdateWindow(hwnd) // 窗口仍隐藏，先完成首帧绘制
 	win.SetWindowPos(hwnd, win.HWND_TOPMOST, vx, vy, vw, vh, win.SWP_SHOWWINDOW)
 	win.SetForegroundWindow(hwnd)
 	win.SetFocus(hwnd)
-	win.InvalidateRect(hwnd, nil, false)
 
 	// 模态消息循环（不过滤窗口：overlay 打开期间热键线程的心跳等
 	// 消息也要继续处理，否则 watchdog 会误报消息循环无响应）

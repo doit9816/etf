@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -26,10 +27,14 @@ import (
 	"etf/core"
 )
 
-const defaultPort = "9321"
+const (
+	defaultPort  = "9321"
+	shareStartTx = "开始共享（把本机目录发布给远端）"
+)
 
 type guiConfig struct {
 	Name        string `json:"name"`
+	Target      string `json:"target,omitempty"`
 	SaveDir     string `json:"save_dir,omitempty"`
 	ShareDir    string `json:"share_dir,omitempty"`
 	SharePort   string `json:"share_port,omitempty"`
@@ -93,6 +98,8 @@ type fyneGUI struct {
 	shareBtn     *widget.Button
 	mountSel     *widget.Select
 	mountDriveLE *widget.Entry
+	mountBtn     *widget.Button
+	unmountBtn   *widget.Button
 	shareSrv     *core.ShareServer
 
 	// 截屏贴图
@@ -183,6 +190,12 @@ func main() {
 	g.w = w
 	setupUpdateMenu(w, g)
 	g.sm = newShotMgr(g, cfg)
+	// 按实际挂载状态只显示「挂载」或「卸载」其中一个按钮（与 Windows 版一致）。
+	// Fyne 的 DoAndWait 必须在独立 goroutine 里用，延后到主循环启动后执行。
+	go func() {
+		time.Sleep(500 * time.Millisecond)
+		g.syncMountBtns()
+	}()
 
 	g.statusLB = widget.NewLabel("就绪。填好文件接收码 → 点「连接」→ 拖文件即发。")
 	g.statusLB.Wrapping = fyne.TextWrapWord
@@ -205,10 +218,12 @@ func main() {
 	g.mountDriveLE = widget.NewEntry()
 	g.mountDriveLE.PlaceHolder = "Z"
 	g.mountDriveLE.Text = cfg.MountDrive
+	g.mountBtn = widget.NewButton("挂载", g.onMount)
+	g.unmountBtn = widget.NewButton("卸载", g.onUnmount)
 	g.logTE = widget.NewMultiLineEntry()
 	g.logTE.PlaceHolder = "日志"
 	g.bar = widget.NewProgressBar()
-	g.shareBtn = widget.NewButton("开始共享（把本机目录发布给远端）", g.onShareToggle)
+	g.shareBtn = widget.NewButton(shareStartTx, g.onShareToggle)
 
 	// 顶部：文件接收码（两个功能共用）+ 一键连接/断开
 	g.connectBtn = widget.NewButton("连接", g.onConnectToggle)
@@ -248,15 +263,32 @@ func main() {
 		g.shareROCB,
 	)
 	mountHint := widget.NewLabel("— 或挂载对方共享的目录为本机磁盘（选设备即可，IP 自动解析）—")
-	mountRow := container.NewBorder(nil, nil, widget.NewLabel("挂载设备:"), container.NewHBox(
-		widget.NewLabel("盘符"), container.NewGridWrap(fyne.NewSize(56, 36), g.mountDriveLE),
-		widget.NewButton("挂载", g.onMount), widget.NewButton("卸载", g.onUnmount)), g.mountSel)
+	mountDeviceRow := container.NewBorder(nil, nil, widget.NewLabel("挂载设备:"),
+		widget.NewButton("刷新设备", g.onRefresh), g.mountSel)
+	var mountActionRow fyne.CanvasObject
+	if runtime.GOOS == "windows" {
+		// Windows 才需要盘符；与 walk 版保持一致的两行布局，避免控件互相挤压。
+		mountActionRow = container.NewBorder(nil, nil, widget.NewLabel("盘符:"), nil,
+			container.NewHBox(container.NewGridWrap(fyne.NewSize(56, 36), g.mountDriveLE),
+				g.mountBtn, g.unmountBtn))
+	} else {
+		// macOS 自动挂载到 /Volumes 并显示在 Finder「位置」；Linux 由系统决定挂载点。
+		where := "自动挂载到 Finder「位置」"
+		if runtime.GOOS != "darwin" {
+			where = "由系统自动选择挂载位置"
+		}
+		mountActionRow = container.NewBorder(nil, nil, widget.NewLabel("操作:"), nil,
+			container.NewHBox(g.mountBtn, g.unmountBtn, widget.NewLabel(where)))
+	}
 	tabShare := container.NewVBox(
 		shareDirRow, shareCfgRow, g.shareBtn,
 		widget.NewSeparator(),
-		mountHint, mountRow,
+		mountHint, mountDeviceRow, mountActionRow,
 	)
 
+	if cfg.Target != "" {
+		g.peerSel.Selected = cfg.Target // 恢复上次的发送目标
+	}
 	if cfg.MountTarget != "" {
 		g.mountSel.Selected = cfg.MountTarget // 恢复上次选择（刷新设备后会自动校正）
 	}
@@ -892,11 +924,41 @@ func (g *fyneGUI) mountDrive() string {
 	return "Z"
 }
 
+// setMountBtns: 按挂载状态只显示一个按钮：已挂载→「卸载」，未挂载→「挂载」。
+// 需在 UI 线程调用。
+func (g *fyneGUI) setMountBtns(mounted bool) {
+	if g.mountBtn != nil {
+		if mounted {
+			g.mountBtn.Hide()
+		} else {
+			g.mountBtn.Show()
+		}
+	}
+	if g.unmountBtn != nil {
+		if mounted {
+			g.unmountBtn.Show()
+		} else {
+			g.unmountBtn.Hide()
+		}
+	}
+}
+
+// syncMountBtns: 后台检测是否已挂载，再切到对应按钮。控件读取放到 Fyne 主线程，避免竞态。
+func (g *fyneGUI) syncMountBtns() {
+	drive := ""
+	fyne.DoAndWait(func() { drive = g.mountDrive() })
+	mounted := core.IsMounted(drive)
+	g.ui(func() { g.setMountBtns(mounted) })
+}
+
 // currentCfg: 汇总界面上所有配置项，避免各处只写局部字段而覆盖丢失其他项
 func (g *fyneGUI) currentCfg() guiConfig {
 	c := guiConfig{}
 	if g.nameLE != nil {
 		c.Name = g.nameLE.Text
+	}
+	if g.peerSel != nil {
+		c.Target = g.peerSel.Selected
 	}
 	if g.saveLE != nil {
 		c.SaveDir = g.saveLE.Text
@@ -915,6 +977,18 @@ func (g *fyneGUI) currentCfg() guiConfig {
 	}
 	if g.mountDriveLE != nil {
 		c.MountDrive = g.mountDrive()
+	}
+	if g.shotDirLE != nil {
+		if d := strings.TrimSpace(g.shotDirLE.Text); d != "" {
+			c.ShotDir = d
+		}
+	}
+	if g.sm != nil {
+		c.HotShot = g.sm.hotkeys[hkShot]
+		c.HotShotCopy = g.sm.hotkeys[hkShotCopy]
+		c.HotPin = g.sm.hotkeys[hkPin]
+		c.HotPinsHide = g.sm.hotkeys[hkPinsHide]
+		c.HotDisabled = g.sm.disabled
 	}
 	c.ExitOnClose = g.exitOnClose
 	c.ShareOn = g.shareOn
@@ -950,7 +1024,7 @@ func (g *fyneGUI) onShareToggle() {
 		g.shareSrv = nil
 		g.shareOn = false
 		saveCfg(g.currentCfg())
-		g.ui(func() { g.shareBtn.SetText("开始共享") })
+		g.ui(func() { g.shareBtn.SetText(shareStartTx) })
 		g.logf("[共享] 已停止")
 		return
 	}
@@ -1016,12 +1090,15 @@ func (g *fyneGUI) onMount() {
 	}
 	g.busy = true
 	g.mu.Unlock()
+	g.ui(func() { g.mountBtn.Disable(); g.unmountBtn.Disable() })
 
 	go func() {
 		defer func() {
 			g.mu.Lock()
 			g.busy = false
 			g.mu.Unlock()
+			g.ui(func() { g.mountBtn.Enable(); g.unmountBtn.Enable() })
+			g.syncMountBtns()
 		}()
 		if vip == "" {
 			g.setStatus("正在连接网络…")
@@ -1054,7 +1131,22 @@ func (g *fyneGUI) onMount() {
 
 // onUnmount: 卸载挂载的磁盘
 func (g *fyneGUI) onUnmount() {
+	g.mu.Lock()
+	if g.busy {
+		g.mu.Unlock()
+		return
+	}
+	g.busy = true
+	g.mu.Unlock()
+	g.ui(func() { g.mountBtn.Disable(); g.unmountBtn.Disable() })
 	go func() {
+		defer func() {
+			g.mu.Lock()
+			g.busy = false
+			g.mu.Unlock()
+			g.ui(func() { g.mountBtn.Enable(); g.unmountBtn.Enable() })
+			g.syncMountBtns()
+		}()
 		res, err := core.UnmountRemote(g.mountDrive(), g.logf)
 		if err != nil {
 			g.logf("[卸载] ✘ %v", err)

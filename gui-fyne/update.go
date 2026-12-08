@@ -95,11 +95,29 @@ func (g *fyneGUI) onCheckUpdate() {
 	}()
 }
 
-// setupUpdateMenu: 挂主菜单「帮助 → 检查更新」并启动静默检测
+// onAbout: 展示版本与项目信息（与 Windows 版菜单项对齐）
+func (g *fyneGUI) onAbout() {
+	ver := core.AppVersion
+	if ver == "" || ver == "0.0.0" {
+		ver = "开发版"
+	}
+	platform := runtime.GOOS
+	if platform == "darwin" {
+		platform = "macOS"
+	}
+	g.ui(func() {
+		dialog.ShowInformation("关于 etf 快传",
+			fmt.Sprintf("etf 快传 v%s\n运行平台: %s\n\n跨网络文件互传 · 屏幕截图贴图 · 磁盘共享\n\n项目源码: https://github.com/doit9816/etf", ver, platform),
+			g.w)
+	})
+}
+
+// setupUpdateMenu: 挂主菜单「帮助 → 检查更新 / 关于」并启动静默检测
 func setupUpdateMenu(w fyne.Window, g *fyneGUI) {
 	w.SetMainMenu(fyne.NewMainMenu(
 		fyne.NewMenu("帮助",
 			fyne.NewMenuItem("检查更新", g.onCheckUpdate),
+			fyne.NewMenuItem("关于 etf 快传", g.onAbout),
 		),
 	))
 	go g.checkUpdateSilent()

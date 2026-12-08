@@ -18,7 +18,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  GO_VERSION: "1.23.12"          # 与本地 garble 兼容的版本
+  GO_VERSION: "1.25.6"           # macOS 15.6 已验证；Go 1.23 的 arm64 linker-signed 产物会被系统终止
   EASYTIER_VERSION: "v2.6.4"     # 网络内核（EasyTier 官方 release）
 
 jobs:

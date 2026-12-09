@@ -293,6 +293,11 @@ func (s *shotMgr) captureMode(mode shotMode) {
 	s.busy = true
 	s.mu.Unlock()
 	if !s.ensureScreenPermission() {
+		// 无屏幕录制权限时直接返回，必须复位 busy——否则用户去系统设置
+		// 授权后回来再点截图，会被 busy 挡住，表现为"点击截图没反应"。
+		s.mu.Lock()
+		s.busy = false
+		s.mu.Unlock()
 		return
 	}
 	go func() {

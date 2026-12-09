@@ -9,6 +9,7 @@ import (
 	"image"
 	"image/png"
 	"syscall"
+	"time"
 	"unicode/utf16"
 	"unsafe"
 
@@ -22,6 +23,18 @@ var (
 	procRegClipFormat = u32.NewProc("RegisterClipboardFormatW")
 )
 
+// openClipboardRetry: 剪贴板被其他窗口短暂占用时重试，降低偶发"复制失败"。
+// 调用方已持有 ClipboardMu，此处仅处理进程外其他程序的占用。
+func openClipboardRetry() bool {
+	for i := 0; i < 20; i++ {
+		if win.OpenClipboard(0) {
+			return true
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return false
+}
+
 func globalSize(h win.HGLOBAL) uintptr {
 	r, _, _ := procGlobalSize.Call(uintptr(h))
 	return r
@@ -29,6 +42,12 @@ func globalSize(h win.HGLOBAL) uintptr {
 
 // ClipboardRead: 读本机剪贴板，图片优先，其次文本。
 func ClipboardRead() ClipReadResult {
+	ClipboardMu.Lock()
+	defer ClipboardMu.Unlock()
+	return clipboardReadLocked()
+}
+
+func clipboardReadLocked() ClipReadResult {
 	// 先试图片（PNG / DIB）
 	if pngBytes, ok := readClipPNG(); ok {
 		return ClipReadResult{Kind: "image", Data: pngBytes, Ok: true}
@@ -42,6 +61,12 @@ func ClipboardRead() ClipReadResult {
 
 // ClipboardWrite: 写本机剪贴板。
 func ClipboardWrite(kind string, data []byte) error {
+	ClipboardMu.Lock()
+	defer ClipboardMu.Unlock()
+	return clipboardWriteLocked(kind, data)
+}
+
+func clipboardWriteLocked(kind string, data []byte) error {
 	if kind == "image" {
 		return writeClipPNG(data)
 	}
@@ -51,7 +76,7 @@ func ClipboardWrite(kind string, data []byte) error {
 /* ---------------- 文本 ---------------- */
 
 func readClipText() (string, bool) {
-	if !win.OpenClipboard(0) {
+	if !openClipboardRetry() {
 		return "", false
 	}
 	defer win.CloseClipboard()
@@ -98,7 +123,7 @@ func writeClipText(s string) error {
 	copy(unsafe.Slice((*uint16)(p), len(u)), u)
 	win.GlobalUnlock(hg)
 
-	if !win.OpenClipboard(0) {
+	if !openClipboardRetry() {
 		win.GlobalFree(hg)
 		return errClipboardOpen
 	}
@@ -134,7 +159,7 @@ func writeClipPNG(pngBytes []byte) error {
 		return errClipboardAlloc
 	}
 
-	if !win.OpenClipboard(0) {
+	if !openClipboardRetry() {
 		if hPNG != 0 {
 			win.GlobalFree(hPNG)
 		}
@@ -171,7 +196,7 @@ func writeClipPNG(pngBytes []byte) error {
 
 // readClipPNG: 优先读 PNG 格式，其次 DIB 转 PNG。
 func readClipPNG() ([]byte, bool) {
-	if !win.OpenClipboard(0) {
+	if !openClipboardRetry() {
 		return nil, false
 	}
 	defer win.CloseClipboard()

@@ -47,6 +47,17 @@ type ClipSync struct {
 // 全局引用：handleConn 收到 clip 消息时据此写入本机剪贴板。
 var gClipSync atomic.Pointer[ClipSync]
 
+// ClipboardMu 串行化所有对系统剪贴板的访问。
+//
+// Windows 剪贴板是进程间全局独占资源：同一时刻只有一个线程能 OpenClipboard。
+// 截图复制走 GUI 线程、同步轮询走后台 goroutine，若并发访问：
+//   - 轻则 OpenClipboard 返回 false（表现为"截图复制失败、粘贴没内容"）；
+//   - 重则一个线程 GlobalLock 到的指针被另一个线程 EmptyClipboard/GlobalFree
+//     释放，读的时候直接 fatal fault 崩溃。
+//
+// 因此所有剪贴板读写入口（core 的平台读写 + GUI 截图复制/贴图）都必须持有这把锁。
+var ClipboardMu sync.Mutex
+
 // NewClipSync: 创建同步控制器。readClip/writeClip/peers 由平台 GUI 注入。
 func NewClipSync(from string,
 	readClip func() ClipReadResult,

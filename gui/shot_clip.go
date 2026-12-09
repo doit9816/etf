@@ -9,18 +9,32 @@ import (
 	"image"
 	"image/png"
 	"syscall"
+	"time"
 	"unsafe"
 
+	"etf/core"
 	"github.com/lxn/win"
 )
 
-// setClipboardDIB: 把 BGRA 像素以 CF_DIB 写入剪贴板（截图复制用）
-func setClipboardDIB(hwnd win.HWND, bgra []byte, w, h int) bool {
-	if !win.OpenClipboard(hwnd) {
-		return false
+// openClipboardRetry: 剪贴板被其他窗口短暂占用时重试，降低"复制失败"概率。
+func openClipboardRetry(hwnd win.HWND) bool {
+	for i := 0; i < 20; i++ {
+		if win.OpenClipboard(hwnd) {
+			return true
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
-	defer win.CloseClipboard()
-	win.EmptyClipboard()
+	return false
+}
+
+// setClipboardDIB: 把 BGRA 像素以 CF_DIB 写入剪贴板（截图复制用）
+//
+// 与剪贴板同步共用 core.ClipboardMu，避免 GUI 线程与后台轮询并发访问
+// 全局剪贴板导致复制失败或读到失效内存崩溃。
+// 写入采用"先备好数据、再清空写入"的原子方式，任何前置失败都不触碰本机剪贴板。
+func setClipboardDIB(hwnd win.HWND, bgra []byte, w, h int) bool {
+	core.ClipboardMu.Lock()
+	defer core.ClipboardMu.Unlock()
 
 	const headerSize = 40
 	total := headerSize + len(bgra)
@@ -33,7 +47,6 @@ func setClipboardDIB(hwnd win.HWND, bgra []byte, w, h int) bool {
 		win.GlobalFree(hg)
 		return false
 	}
-	defer win.GlobalUnlock(hg)
 	buf := (*[1 << 30]byte)(unsafe.Pointer(p))[:total]
 
 	binary.LittleEndian.PutUint32(buf[0:], 40)                 // biSize
@@ -44,13 +57,26 @@ func setClipboardDIB(hwnd win.HWND, bgra []byte, w, h int) bool {
 	binary.LittleEndian.PutUint32(buf[16:], 0)                 // BI_RGB
 	binary.LittleEndian.PutUint32(buf[20:], uint32(len(bgra))) // biSizeImage
 	copy(buf[headerSize:], bgra)
+	win.GlobalUnlock(hg)
 
-	return win.SetClipboardData(win.CF_DIB, win.HANDLE(hg)) != 0
+	if !openClipboardRetry(hwnd) {
+		win.GlobalFree(hg)
+		return false
+	}
+	defer win.CloseClipboard()
+	win.EmptyClipboard()
+	if win.SetClipboardData(win.CF_DIB, win.HANDLE(hg)) == 0 {
+		win.GlobalFree(hg)
+		return false
+	}
+	return true
 }
 
 // readClipboardImage: 从剪贴板读图片，返回 BGRA 像素
 func readClipboardImage() (bgra []byte, w, h int, ok bool) {
-	if !win.OpenClipboard(0) {
+	core.ClipboardMu.Lock()
+	defer core.ClipboardMu.Unlock()
+	if !openClipboardRetry(0) {
 		return nil, 0, 0, false
 	}
 	defer win.CloseClipboard()

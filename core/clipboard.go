@@ -204,6 +204,14 @@ func handleClipReceived(cd *clipData) {
 	if cs == nil || !cs.IsRunning() {
 		return
 	}
+
+	// 写入前备份本机剪贴板。若写入过程异常导致剪贴板被清空，用它恢复，
+	// 避免用户"复制的东西全没了、粘贴是空的"。
+	var backup ClipReadResult
+	if cs.readClip != nil {
+		backup = cs.readClip()
+	}
+
 	// 关键：写入前后都必须设抑制指纹，防止 700ms 轮询在写入与回读之间
 	// 抢先读到新内容并误当成「本机复制」广播回去（A→B→A 回环）。
 	cs.mu.Lock()
@@ -212,21 +220,50 @@ func handleClipReceived(cd *clipData) {
 	cs.suppressUntil = time.Now().Add(3 * time.Second) // 静默期：大图格式转换后指纹会变，靠时间兜底抑制回环
 	cs.mu.Unlock()
 
-	if err := cs.writeClip(cd.Kind, cd.Data); err != nil {
-		cs.say("[剪贴板] 写入本机失败: " + err.Error())
+	writeErr := cs.writeClip(cd.Kind, cd.Data)
+	if writeErr != nil {
+		cs.say("[剪贴板] 写入本机失败: " + writeErr.Error())
+		// 写入失败可能已清空剪贴板，尝试恢复备份
+		if backup.Ok && len(backup.Data) > 0 {
+			if err := cs.writeClip(backup.Kind, backup.Data); err != nil {
+				cs.say("[剪贴板] 恢复本机剪贴板失败: " + err.Error())
+			} else {
+				cs.say("[剪贴板] 已恢复写入前的本机剪贴板")
+			}
+		}
+		return
+	}
+
+	// 回读实际内容，修正抑制指纹（兼容各平台写入后的格式转换，如 UTF-8/UTF-16、PNG 重新编码）
+	r := cs.readClip()
+	if !r.Ok || len(r.Data) == 0 {
+		// 写入"成功"但回读为空——剪贴板被异常清空，恢复备份。
+		cs.say("[剪贴板] 警告：写入后剪贴板为空")
+		if backup.Ok && len(backup.Data) > 0 {
+			if err := cs.writeClip(backup.Kind, backup.Data); err != nil {
+				cs.say("[剪贴板] 恢复本机剪贴板失败: " + err.Error())
+			} else {
+				cs.say("[剪贴板] 已恢复写入前的本机剪贴板")
+				// 用恢复后的内容重设抑制基线
+				if rr := cs.readClip(); rr.Ok {
+					fp := clipFingerprint(rr.Kind, rr.Data)
+					cs.mu.Lock()
+					cs.suppressFP = fp
+					cs.lastLocalFP = fp
+					cs.suppressUntil = time.Now().Add(3 * time.Second)
+					cs.mu.Unlock()
+				}
+			}
+		}
 		return
 	}
 	cs.say("[剪贴板] 已接收来自 " + cd.From + " 的" + clipKindName(cd.Kind))
-
-	// 回读实际内容，修正抑制指纹（兼容各平台写入后的格式转换，如 UTF-8/UTF-16、PNG 重新编码）
-	if r := cs.readClip(); r.Ok {
-		fp := clipFingerprint(r.Kind, r.Data)
-		cs.mu.Lock()
-		cs.suppressFP = fp
-		cs.lastLocalFP = fp
-		cs.suppressUntil = time.Now().Add(3 * time.Second) // 回读后重新计时
-		cs.mu.Unlock()
-	}
+	fp := clipFingerprint(r.Kind, r.Data)
+	cs.mu.Lock()
+	cs.suppressFP = fp
+	cs.lastLocalFP = fp
+	cs.suppressUntil = time.Now().Add(3 * time.Second) // 回读后重新计时
+	cs.mu.Unlock()
 }
 
 // clipFingerprint: 内容指纹（平台无关）。

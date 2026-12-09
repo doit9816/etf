@@ -16,10 +16,10 @@ import (
 )
 
 var (
-	k32 = syscall.NewLazyDLL("kernel32.dll")
-	u32 = syscall.NewLazyDLL("user32.dll")
-	procGlobalSize     = k32.NewProc("GlobalSize")
-	procRegClipFormat  = u32.NewProc("RegisterClipboardFormatW")
+	k32               = syscall.NewLazyDLL("kernel32.dll")
+	u32               = syscall.NewLazyDLL("user32.dll")
+	procGlobalSize    = k32.NewProc("GlobalSize")
+	procRegClipFormat = u32.NewProc("RegisterClipboardFormatW")
 )
 
 func globalSize(h win.HGLOBAL) uintptr {
@@ -80,11 +80,9 @@ func readClipText() (string, bool) {
 }
 
 func writeClipText(s string) error {
-	if !win.OpenClipboard(0) {
-		return errClipboardOpen
-	}
-	defer win.CloseClipboard()
-	win.EmptyClipboard()
+	// 关键：先把数据完整准备好，确认分配/填充全部成功，再打开并清空剪贴板写入。
+	// 绝不能先 EmptyClipboard 再分配——那样一旦中途失败，本机剪贴板就被留空，
+	// 用户表现为"复制的东西全没了，粘贴是空的"。
 	u := utf16.Encode([]rune(s))
 	u = append(u, 0) // NUL 结尾
 	n := len(u) * 2
@@ -99,6 +97,13 @@ func writeClipText(s string) error {
 	}
 	copy(unsafe.Slice((*uint16)(p), len(u)), u)
 	win.GlobalUnlock(hg)
+
+	if !win.OpenClipboard(0) {
+		win.GlobalFree(hg)
+		return errClipboardOpen
+	}
+	defer win.CloseClipboard()
+	win.EmptyClipboard()
 	if win.SetClipboardData(win.CF_UNICODETEXT, win.HANDLE(hg)) == 0 {
 		win.GlobalFree(hg)
 		return errClipboardSet
@@ -113,23 +118,53 @@ func writeClipPNG(pngBytes []byte) error {
 	if err != nil {
 		return err
 	}
+
+	// 同样先备好两种格式的数据句柄，全部就绪后才清空剪贴板写入。
+	// 若解码或内存分配阶段就失败，绝不触碰本机剪贴板。
+	pngFmt := registerClipFormat("PNG")
+	var hPNG win.HGLOBAL
+	if pngFmt != 0 {
+		hPNG = globalFromBytes(pngBytes)
+	}
+	var hDIB win.HGLOBAL
+	if bgra, w, h, ok := imageToBGRA(img); ok {
+		hDIB = dibFromBGRA(bgra, w, h)
+	}
+	if hPNG == 0 && hDIB == 0 {
+		return errClipboardAlloc
+	}
+
 	if !win.OpenClipboard(0) {
+		if hPNG != 0 {
+			win.GlobalFree(hPNG)
+		}
+		if hDIB != 0 {
+			win.GlobalFree(hDIB)
+		}
 		return errClipboardOpen
 	}
 	defer win.CloseClipboard()
 	win.EmptyClipboard()
 
-	// 同时写 PNG 格式（保真）与 CF_DIB（兼容不支持 PNG 的应用）
-	pngFmt := registerClipFormat("PNG")
-	if pngFmt != 0 {
-		if h := globalFromBytes(pngBytes); h != 0 {
-			win.SetClipboardData(pngFmt, win.HANDLE(h))
+	// 检查写入结果：只要有一个格式成功即视为成功（保留兼容性）。
+	// 不能像以前那样忽略返回值——否则全失败时空剪贴板还被记成"成功"。
+	ok := false
+	if hPNG != 0 {
+		if win.SetClipboardData(pngFmt, win.HANDLE(hPNG)) != 0 {
+			ok = true
+		} else {
+			win.GlobalFree(hPNG)
 		}
 	}
-	if bgra, w, h, ok := imageToBGRA(img); ok {
-		if hd := dibFromBGRA(bgra, w, h); hd != 0 {
-			win.SetClipboardData(win.CF_DIB, win.HANDLE(hd))
+	if hDIB != 0 {
+		if win.SetClipboardData(win.CF_DIB, win.HANDLE(hDIB)) != 0 {
+			ok = true
+		} else {
+			win.GlobalFree(hDIB)
 		}
+	}
+	if !ok {
+		return errClipboardSet
 	}
 	return nil
 }

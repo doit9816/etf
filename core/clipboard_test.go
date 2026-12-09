@@ -155,6 +155,50 @@ func startReceiverOn(addr string, say func(string)) (*ReceiveListener, error) {
 	return rl, nil
 }
 
+// TestClipSyncRecoverWhenWriteLeavesEmpty: 收到远端内容后，若写入把剪贴板清空，
+// 必须用写入前的备份恢复，避免用户"复制的东西全没了、粘贴是空的"。
+func TestClipSyncRecoverWhenWriteLeavesEmpty(t *testing.T) {
+	var mu sync.Mutex
+	// 写入前本机已有内容
+	local := ClipReadResult{Kind: "text", Data: []byte("my-original-copy"), Ok: true}
+	writeCalled := 0
+	readClip := func() ClipReadResult {
+		mu.Lock()
+		defer mu.Unlock()
+		return local
+	}
+	writeClip := func(kind string, data []byte) error {
+		mu.Lock()
+		defer mu.Unlock()
+		writeCalled++
+		if writeCalled == 1 {
+			// 第一次写入（远端内容）异常地把剪贴板清空了
+			local = ClipReadResult{}
+		} else {
+			// 后续写入（恢复备份）正常
+			local = ClipReadResult{Kind: kind, Data: append([]byte(nil), data...), Ok: true}
+		}
+		return nil
+	}
+	peersFunc := func() []PeerInfo { return nil }
+
+	cs := NewClipSync("tester", readClip, writeClip, peersFunc, func(string) {})
+	cs.Start()
+	defer cs.Stop()
+
+	handleClipReceived(&clipData{Kind: "text", Data: []byte("peer-content"), From: "peerA", Seq: 1})
+
+	mu.Lock()
+	defer mu.Unlock()
+	if !local.Ok || string(local.Data) != "my-original-copy" {
+		t.Fatalf("剪贴板未被恢复，当前=%+v (data=%q)，写入次数=%d", local.Ok, local.Data, writeCalled)
+	}
+	if writeCalled < 2 {
+		t.Fatalf("未触发恢复写入，writeCalled=%d", writeCalled)
+	}
+	fmt.Printf("OK: 写入清空后成功恢复备份 %q，写入次数=%d\n", local.Data, writeCalled)
+}
+
 func TestClipFingerprint(t *testing.T) {
 	a := clipFingerprint("text", []byte("hello"))
 	b := clipFingerprint("text", []byte("hello"))

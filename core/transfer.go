@@ -452,6 +452,7 @@ func StartReceiver(port, outDir string, onEvent func(msg string)) (*ReceiveListe
 		}
 	}
 	go func() {
+		defer RecoverPanic("acceptLoop")
 		for {
 			conn, err := ln.Accept()
 			if err != nil {
@@ -474,6 +475,7 @@ func (rl *ReceiveListener) Stop() {
 func (rl *ReceiveListener) Addr() string { return rl.ln.Addr().String() }
 
 func handleConn(conn net.Conn, outDir string, say func(string, ...any)) {
+	defer RecoverPanic("handleConn")
 	defer conn.Close()
 	remote := conn.RemoteAddr().String()
 	br := bufio.NewReader(conn)

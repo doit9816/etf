@@ -197,6 +197,11 @@ func main() {
 	g.shareOn = cfg.ShareOn
 	// 文件日志：按天滚动，保留 7 天
 	openLogFile()
+	// 后台 goroutine panic 兜底：windowsgui 下 panic 堆栈无处输出，
+	// 捕获后写文件日志，避免"应用无故退出"却查不到原因。
+	core.SetPanicHook(func(where string, v any, stack []byte) {
+		writeLog(fmt.Sprintf("[致命] goroutine panic (%s): %v\n%s", where, v, stack))
+	})
 	writeLog("===== etf 快传启动 =====")
 	os.MkdirAll(dlDirOf(), 0o755)
 	if cfg.SaveDir != "" {

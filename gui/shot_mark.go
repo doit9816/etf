@@ -216,10 +216,11 @@ func (m *shotMgr) runMarkEditor(src *shotSel, copyAfter bool) ([]byte, int, int,
 	m.mark = ed
 	defer func() { m.mark = nil }()
 
-	// 先绘制首帧再显示，避免显示瞬间露白闪一下
+	// 先显示再同步绘制首帧：WS_EX_COMPOSITED 隐藏时绘制不进 DWM 合成缓冲，
+	// 显示瞬间会露一帧空白。改为可见后立即 InvalidateRect+UpdateWindow 强制画首帧。
+	win.SetWindowPos(hwnd, win.HWND_TOPMOST, x, y, ed.winW, ed.winH, win.SWP_SHOWWINDOW)
 	win.InvalidateRect(hwnd, nil, false)
 	win.UpdateWindow(hwnd)
-	win.SetWindowPos(hwnd, win.HWND_TOPMOST, x, y, ed.winW, ed.winH, win.SWP_SHOWWINDOW)
 	win.SetForegroundWindow(hwnd)
 	win.SetFocus(hwnd)
 

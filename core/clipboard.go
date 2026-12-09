@@ -127,6 +127,7 @@ func (cs *ClipSync) IsRunning() bool {
 }
 
 func (cs *ClipSync) pollLoop(stopCh chan struct{}) {
+	defer RecoverPanic("clipPollLoop")
 	t := time.NewTicker(700 * time.Millisecond)
 	defer t.Stop()
 	for {
@@ -189,6 +190,7 @@ func (cs *ClipSync) pollOnce() {
 
 // sendClip: 向单个设备发送剪贴板内容（fire-and-forget，不阻塞主流程）。
 func sendClip(addr, kind string, data []byte, from string, seq int64) {
+	defer RecoverPanic("sendClip")
 	conn, err := net.DialTimeout("tcp", addr, 3*time.Second)
 	if err != nil {
 		return

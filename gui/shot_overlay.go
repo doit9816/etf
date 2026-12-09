@@ -152,11 +152,14 @@ func (m *shotMgr) runOverlay() (*shotSel, bool) {
 		return nil, false
 	}
 	o.hwnd = hwnd
-	// 先绘制第一帧再显示：避免 SWP_SHOWWINDOW 后到首次 WM_PAINT 之间露出空白闪一下。
+	// 先显示再同步绘制第一帧：WS_EX_COMPOSITED 窗口在隐藏状态下 UpdateWindow
+	// 的绘制不会进入 DWM 合成缓冲，SWP_SHOWWINDOW 瞬间会露一帧空白（偶发闪烁根因）。
+	// 改为窗口可见后立即 InvalidateRect+UpdateWindow 强制画首帧，
+	// DWM 合成的就是已画好的暗化背景，消除空窗帧。
 	o.hadPaint = false
-	win.InvalidateRect(hwnd, nil, false)
-	win.UpdateWindow(hwnd) // 窗口仍隐藏，先完成首帧绘制
 	win.SetWindowPos(hwnd, win.HWND_TOPMOST, vx, vy, vw, vh, win.SWP_SHOWWINDOW)
+	win.InvalidateRect(hwnd, nil, false)
+	win.UpdateWindow(hwnd)
 	win.SetForegroundWindow(hwnd)
 	win.SetFocus(hwnd)
 

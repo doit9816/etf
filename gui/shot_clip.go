@@ -27,49 +27,19 @@ func openClipboardRetry(hwnd win.HWND) bool {
 	return false
 }
 
-// setClipboardDIB: 把 BGRA 像素以 CF_DIB 写入剪贴板（截图复制用）
+// setClipboardDIB: 把 BGRA 像素写入剪贴板（截图复制用）
 //
-// 与剪贴板同步共用 core.ClipboardMu，避免 GUI 线程与后台轮询并发访问
-// 全局剪贴板导致复制失败或读到失效内存崩溃。
-// 写入采用"先备好数据、再清空写入"的原子方式，任何前置失败都不触碰本机剪贴板。
+// 关键：必须同时写 PNG 注册格式 + CF_DIB，与剪贴板同步路径保持一致。
+// 只写 CF_DIB 时，微信/浏览器/多数办公软件粘贴会显示空白（它们优先读 PNG）。
+// 这里把 BGRA 编码为 PNG 后交给 core.ClipboardWrite 统一处理——它内部持有
+// core.ClipboardMu（串行化 GUI 与后台同步），并原子地写入 PNG + CF_DIB 双格式。
 func setClipboardDIB(hwnd win.HWND, bgra []byte, w, h int) bool {
-	core.ClipboardMu.Lock()
-	defer core.ClipboardMu.Unlock()
-
-	const headerSize = 40
-	total := headerSize + len(bgra)
-	hg := win.GlobalAlloc(win.GMEM_MOVEABLE, uintptr(total))
-	if hg == 0 {
+	img := bgraToRGBA(bgra, w, h)
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
 		return false
 	}
-	p := win.GlobalLock(hg)
-	if p == nil {
-		win.GlobalFree(hg)
-		return false
-	}
-	buf := (*[1 << 30]byte)(unsafe.Pointer(p))[:total]
-
-	binary.LittleEndian.PutUint32(buf[0:], 40)                 // biSize
-	binary.LittleEndian.PutUint32(buf[4:], uint32(w))          // biWidth
-	binary.LittleEndian.PutUint32(buf[8:], uint32(-h))         // biHeight（负=top-down）
-	binary.LittleEndian.PutUint16(buf[12:], 1)                 // biPlanes
-	binary.LittleEndian.PutUint16(buf[14:], 32)                // biBitCount
-	binary.LittleEndian.PutUint32(buf[16:], 0)                 // BI_RGB
-	binary.LittleEndian.PutUint32(buf[20:], uint32(len(bgra))) // biSizeImage
-	copy(buf[headerSize:], bgra)
-	win.GlobalUnlock(hg)
-
-	if !openClipboardRetry(hwnd) {
-		win.GlobalFree(hg)
-		return false
-	}
-	defer win.CloseClipboard()
-	win.EmptyClipboard()
-	if win.SetClipboardData(win.CF_DIB, win.HANDLE(hg)) == 0 {
-		win.GlobalFree(hg)
-		return false
-	}
-	return true
+	return core.ClipboardWrite("image", buf.Bytes()) == nil
 }
 
 // readClipboardImage: 从剪贴板读图片，返回 BGRA 像素

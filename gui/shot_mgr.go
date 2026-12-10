@@ -199,6 +199,7 @@ func (m *shotMgr) applyAllAsync() {
 	req := &hotApplyReq{id: 0, val: "", result: make(chan error, 1)}
 	win.PostMessage(m.hwnd, hfWM_APP_APPLY_HOT, 0, uintptr(unsafe.Pointer(req)))
 	go func() {
+		defer shotRecover("hotApplyWait")
 		select {
 		case err := <-req.result:
 			if err != nil {
@@ -303,6 +304,7 @@ func mouseHookRemove() {
 }
 
 func (m *shotMgr) loop() {
+	defer shotRecover("shotLoop")
 	runtime.LockOSThread()
 	hInst := win.GetModuleHandle(nil)
 	if shotWndProcPtr == 0 {
@@ -350,6 +352,7 @@ func (m *shotMgr) loop() {
 
 // watchdog: 心跳监测（主进程 goroutine，只记日志不自愈）
 func (m *shotMgr) watchdog() {
+	defer shotRecover("shotWatchdog")
 	const beatInterval = 3 * time.Second
 	const deadAfter = 8 * time.Second
 	m.lastBeat = time.Now()

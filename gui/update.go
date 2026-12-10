@@ -14,6 +14,7 @@ import (
 
 // checkUpdateSilent: 启动后后台检查一次（开发版 0.0.0 不提示，避免打扰）
 func (g *etfGUI) checkUpdateSilent() {
+	defer core.RecoverPanic("checkUpdateSilent")
 	if core.AppVersion == "0.0.0" {
 		return
 	}
@@ -43,6 +44,7 @@ func (g *etfGUI) msgBox(title, text string, style walk.MsgBoxStyle) int {
 func (g *etfGUI) onCheckUpdate() {
 	g.setStatus("正在检查更新…")
 	go func() {
+		defer core.RecoverPanic("onCheckUpdate")
 		info, hasNew, err := core.CheckUpdate(g.logf)
 		if err != nil {
 			g.setStatus("检查更新失败: " + err.Error())

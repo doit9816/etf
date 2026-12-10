@@ -48,6 +48,20 @@ func tailLine(s string) string {
 	return strings.TrimSpace(lines[len(lines)-1])
 }
 
+// isExitCode: 精确判断命令退出码（如 net use 返回 5 = ERROR_ACCESS_DENIED）。
+// 不能用 strings.Contains(err, "status 5")——会误配 exit status 50 / 512 等。
+func isExitCode(err error, code int) bool {
+	if err == nil {
+		return false
+	}
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		return ee.ExitCode() == code
+	}
+	// 兜底：非 ExitError 时按文本精确比对
+	return err.Error() == fmt.Sprintf("exit status %d", code)
+}
+
 // splitHostPortDefault: "ip:port" 或 "ip" 拆分，端口缺省用 def
 func splitHostPortDefault(hostPort, def string) (string, string) {
 	hostPort = strings.TrimSpace(hostPort)

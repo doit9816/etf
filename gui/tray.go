@@ -16,6 +16,8 @@ import (
 
 	"github.com/lxn/walk"
 	"github.com/lxn/win"
+
+	"etf/core"
 )
 
 // 单实例互斥体：托盘驻留后用户再次双击 exe，不再起第二份，而是唤出已有窗口
@@ -195,6 +197,7 @@ func (g *etfGUI) hideToTray() {
 	if g.ni != nil && !g.trayHintShown {
 		g.trayHintShown = true
 		go func() {
+			defer core.RecoverPanic("trayHint")
 			time.Sleep(400 * time.Millisecond)
 			g.notify("etf 快传仍在后台运行", "已缩到系统托盘：左键单击图标可重新打开，右键可退出。")
 		}()

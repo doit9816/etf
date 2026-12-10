@@ -386,6 +386,7 @@ func main() {
 			idx = 2
 		}
 		go func() {
+			defer core.RecoverPanic("switchTab")
 			time.Sleep(300 * time.Millisecond)
 			g.mw.Synchronize(func() { g.tabs.SetCurrentIndex(idx) })
 		}()
@@ -413,6 +414,7 @@ func main() {
 	// 启动自动连接：接收码已配置时，打开窗口即自动组网并搜索设备
 	if cfg.Name != "" {
 		go func() {
+			defer core.RecoverPanic("startupAutoConnect")
 			if err := g.ensureNet(cfg.Name, core.DefaultSecret); err != nil {
 				g.setStatus("自动连接失败: " + err.Error())
 				g.logf("[网络] 自动连接失败: %v", err)
@@ -556,6 +558,7 @@ func (g *etfGUI) onDisconnect() {
 	g.mu.Unlock()
 	g.setStatus("正在断开网络…")
 	go func() {
+		defer core.RecoverPanic("onDisconnect")
 		defer func() {
 			g.mu.Lock()
 			g.busy = false
@@ -601,6 +604,7 @@ func (g *etfGUI) refreshPeersAsync() {
 	g.scanning = true
 	g.mu.Unlock()
 	go func() {
+		defer core.RecoverPanic("refreshPeersAsync")
 		defer func() {
 			g.mu.Lock()
 			g.scanning = false
@@ -707,6 +711,7 @@ func (g *etfGUI) startPolling() {
 	done := g.pollDone
 	g.mu.Unlock()
 	go func() {
+		defer core.RecoverPanic("startPolling")
 		t := time.NewTicker(30 * time.Second)
 		defer t.Stop()
 		for {
@@ -863,6 +868,7 @@ func (g *etfGUI) send(paths []string) {
 	})
 
 	go func() {
+		defer core.RecoverPanic("onSend")
 		defer func() {
 			g.mu.Lock()
 			g.busy = false
@@ -994,6 +1000,7 @@ func (g *etfGUI) onConnectOnly() {
 	g.mu.Unlock()
 	g.mw.Synchronize(func() { g.statusLB.SetText("正在连接网络…") })
 	go func() {
+		defer core.RecoverPanic("onConnect")
 		defer func() {
 			g.mu.Lock()
 			g.busy = false
@@ -1026,6 +1033,7 @@ func (g *etfGUI) onRefresh() {
 		g.busy = true
 		g.mu.Unlock()
 		go func() {
+			defer core.RecoverPanic("onRefreshConnect")
 			defer func() {
 				g.mu.Lock()
 				g.busy = false
@@ -1086,6 +1094,7 @@ func (g *etfGUI) syncMountBtns() {
 	driveCh := make(chan string, 1)
 	g.mw.Synchronize(func() { driveCh <- g.mountDrive() })
 	go func() {
+		defer core.RecoverPanic("syncMountBtns")
 		drive := <-driveCh
 		mounted := core.IsMounted(drive)
 		g.mw.Synchronize(func() { g.setMountBtns(mounted) })
@@ -1181,6 +1190,7 @@ func (g *etfGUI) onShareToggle() {
 	g.shareBtn.SetEnabled(false)
 	g.mw.Synchronize(func() { g.statusLB.SetText("正在连接网络…") })
 	go func() {
+		defer core.RecoverPanic("onShareToggle")
 		defer func() {
 			g.mu.Lock()
 			g.busy = false
@@ -1232,6 +1242,7 @@ func (g *etfGUI) onMount() {
 	g.mu.Unlock()
 
 	go func() {
+		defer core.RecoverPanic("onMount")
 		defer func() {
 			g.mu.Lock()
 			g.busy = false
@@ -1292,6 +1303,7 @@ func setDavNiceName(ip, port string, logf func(string, ...any)) {
 // onUnmount: 卸载挂载的磁盘
 func (g *etfGUI) onUnmount() {
 	go func() {
+		defer core.RecoverPanic("onUnmount")
 		res, err := core.UnmountRemote(g.mountDrive(), g.logf)
 		if err != nil {
 			g.logf("[卸载] ✘ %v", err)

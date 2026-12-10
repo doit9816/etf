@@ -149,16 +149,28 @@ func MountRemote(hostPort, password, drive string, logf func(string, ...any)) (s
 	case "windows":
 		ensureWebClient(say)
 		drive = stringsMapDrive(drive)
-		// 先清掉同盘符的旧映射，避免残留连接导致 ERROR_ACCESS_DENIED / 多个连接
-		_, _ = runCmd("net", "use", drive+":", "/delete", "/y")
+		// 先清掉同盘符的旧映射，避免残留连接导致 ERROR_ACCESS_DENIED / 多个连接。
+		// 必须强制清理：普通 net use /delete 在盘符被资源管理器窗口/打开文件占用时
+		// 会失败（exit 5），残留映射会让随后的挂载也撞上 exit 5 拒绝访问。
+		if hadMapping(drive + ":") {
+			say("[挂载] 清理旧映射 %s（会关闭该盘上打开的文件句柄）", drive+":")
+		}
+		_ = forceUnmountDrive(drive + ":")
 		out, err := runCmd("net", "use", drive+":", httpURL, "/user:etf", password, "/persistent:no")
+		// exit 5 且无输出：多为 WebDAV 重定向器尚未就绪或残留凭据，等一等再重试一次
+		if isExitCode(err, 5) && tailLine(out) == "" {
+			say("[挂载] 挂载被拒绝且无提示，等待 WebDAV 服务就绪后重试一次")
+			waitWebClientReady()
+			_ = forceUnmountDrive(drive + ":")
+			out, err = runCmd("net", "use", drive+":", httpURL, "/user:etf", password, "/persistent:no")
+		}
 		if err != nil {
 			detail := tailLine(out)
 			if detail == "" {
 				detail = out
 			}
-			// error 5 = 拒绝访问，常见于 WebDAV HTTP Basic 未放开 / 凭据残留
-			if strings.Contains(err.Error(), "status 5") && detail == "" {
+			// error 5 = 拒绝访问，常见于 WebDAV HTTP Basic 未放开 / 凭据残留 / 服务未就绪
+			if isExitCode(err, 5) && detail == "" {
 				detail = "拒绝访问：请确认已以管理员身份运行本程序（需放开 WebDAV 认证），并确认对方共享已开启"
 			}
 			return "", fmt.Errorf("%v: %s", err, detail)
@@ -228,9 +240,20 @@ func UnmountRemote(drive string, logf func(string, ...any)) (string, error) {
 	switch runtime.GOOS {
 	case "windows":
 		drive = stringsMapDrive(drive)
+		// 优先用 WNetCancelConnection2W(fForce=TRUE) 强制断开：net use /delete
+		// 在盘符被资源管理器窗口/打开文件占用时会返回 exit 5（access denied）
+		// 且无任何输出，强制模式可关闭占用句柄；已断开时幂等成功。
+		if ferr := forceUnmountDrive(drive + ":"); ferr == nil {
+			return drive + ": 已卸载", nil
+		}
+		// 兜底：仍走 net use /delete，但把真实错误文本带出来便于诊断
 		out, err := runCmd("net", "use", drive+":", "/delete", "/y")
 		if err != nil {
-			return "", fmt.Errorf("%v: %s", err, tailLine(out))
+			detail := tailLine(out)
+			if detail == "" {
+				detail = "盘符被占用或连接异常（可关闭正在访问该盘的资源管理器窗口后重试）"
+			}
+			return "", fmt.Errorf("%v: %s", err, detail)
 		}
 		return drive + ": 已卸载", nil
 	case "darwin":
@@ -287,27 +310,56 @@ func ensureWebClient(say func(string, ...any)) {
 	// 服务未启动则启动（GUI 以管理员运行时可用）
 	if out, err := runCmd("sc", "query", "WebClient"); err != nil || !contains(out, "RUNNING") {
 		runCmd("sc", "config", "WebClient", "start=", "demand")
-		runCmd("net", "start", "WebClient")
-		say("[挂载] 已启动 WebClient 服务")
+		if _, serr := runCmd("net", "start", "WebClient"); serr != nil {
+			say("[挂载] 启动 WebClient 服务失败（可能需要管理员权限）: %v", serr)
+		} else {
+			waitWebClientReady()
+			say("[挂载] 已启动 WebClient 服务")
+		}
 	}
 	// 管理员进程挂载的盘对普通权限资源管理器也可见
 	if out, err := runCmd("reg", "query",
 		`HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System`,
 		"/v", "EnableLinkedConnections"); err != nil || !contains(out, "0x1") {
-		runCmd("reg", "add", `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System`,
-			"/v", "EnableLinkedConnections", "/t", "REG_DWORD", "/d", "1", "/f")
-		say("[挂载] 已启用 EnableLinkedConnections（挂载盘资源管理器可见）")
+		if _, aerr := runCmd("reg", "add", `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System`,
+			"/v", "EnableLinkedConnections", "/t", "REG_DWORD", "/d", "1", "/f"); aerr != nil {
+			say("[挂载] 启用 EnableLinkedConnections 失败（需管理员权限，挂载盘可能对资源管理器不可见）")
+		} else {
+			say("[挂载] 已启用 EnableLinkedConnections（挂载盘资源管理器可见）")
+		}
 	}
-	// 解除 BasicAuth 与大文件限制（管理员）
+	// 解除 BasicAuth 与大文件限制（管理员）。
+	// 注意：注册表写入失败时绝不重启服务——重启会断开系统内其它 WebDAV 映射，
+	// 且未写入成功时重启也毫无意义。
 	if out, err := runCmd("reg", "query",
 		`HKLM\SYSTEM\CurrentControlSet\Services\WebClient\Parameters`,
 		"/v", "BasicAuthLevel"); err != nil || !contains(out, "0x2") {
-		runCmd("reg", "add", `HKLM\SYSTEM\CurrentControlSet\Services\WebClient\Parameters`,
-			"/v", "BasicAuthLevel", "/t", "REG_DWORD", "/d", "2", "/f")
+		if _, aerr := runCmd("reg", "add", `HKLM\SYSTEM\CurrentControlSet\Services\WebClient\Parameters`,
+			"/v", "BasicAuthLevel", "/t", "REG_DWORD", "/d", "2", "/f"); aerr != nil {
+			say("[挂载] 解除 WebDAV 认证限制失败（需以管理员身份运行，HTTP 挂载可能被拒绝）")
+			return
+		}
 		runCmd("reg", "add", `HKLM\SYSTEM\CurrentControlSet\Services\WebClient\Parameters`,
 			"/v", "FileSizeLimitInBytes", "/t", "REG_DWORD", "/d", "4294967295", "/f")
+		// 仅在确实需要生效时才重启服务，并等待重定向器就绪
 		runCmd("net", "stop", "WebClient")
 		runCmd("net", "start", "WebClient")
+		waitWebClientReady()
 		say("[挂载] 已解除 WebDAV 认证与文件大小限制")
 	}
+}
+
+// waitWebClientReady: WebClient 服务重启后，WebDAV 重定向器(MRxDAV)需要一点时间
+// 才能真正接受 net use 挂载。此时若立刻挂载，net use 会返回 exit 5（拒绝访问）
+// 且无任何输出——表现就是「挂载失败: exit status 5:」。轮询等 RUNNING 后再稳一稳。
+func waitWebClientReady() {
+	for i := 0; i < 30; i++ { // 最多约 6 秒
+		out, err := runCmd("sc", "query", "WebClient")
+		if err == nil && contains(out, "RUNNING") {
+			break
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	// 即便已 RUNNING，MRxDAV 初始化仍可能滞后，留额外缓冲
+	time.Sleep(1200 * time.Millisecond)
 }

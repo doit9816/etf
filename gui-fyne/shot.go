@@ -407,6 +407,16 @@ func (s *shotMgr) ensureScreenPermission() bool {
 		return true
 	}
 	platformRequestScreenPermission()
+	// 系统授权框是异步的：用户点「允许」后 TCC 记录要过一小会儿才对本进程生效。
+	// 这里轮询等一下，授权成功就直接继续截屏，不再弹下面的说明框（避免
+	// 「明明已经点了允许，却还提示需要授权」的二次打扰）。
+	for i := 0; i < 12; i++ {
+		time.Sleep(250 * time.Millisecond)
+		if platformHasScreenPermission() {
+			s.g.logf("[截屏] 已获得屏幕录制权限")
+			return true
+		}
+	}
 	dialog.ShowConfirm("需要「屏幕录制」权限",
 		"macOS 不允许程序自动开启此权限，必须由您手动允许一次（所有软件都一样）：\n\n"+
 			"1. 若刚弹出系统授权框，点「允许」即可；\n"+

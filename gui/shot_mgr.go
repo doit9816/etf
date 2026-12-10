@@ -605,7 +605,7 @@ func (m *shotMgr) doShot(copyToClip bool) {
 	m.lastW, m.lastH = sel.w, sel.h
 	m.mu.Unlock()
 	m.g.logf("%s", msg)
-	m.g.mw.Synchronize(func() { m.refreshList() })
+	m.g.uiSync(func() { m.refreshList() })
 }
 
 func (m *shotMgr) savePNG(bgra []byte, w, h int) (string, error) {
@@ -806,7 +806,7 @@ func (m *shotMgr) clearShots() {
 	m.lastBGRA = nil
 	m.mu.Unlock()
 	m.g.logf("[截图] 已清空 %d 条记录", n)
-	m.g.mw.Synchronize(func() { m.refreshList() })
+	m.g.uiSync(func() { m.refreshList() })
 }
 
 /* ---------------- 贴图缩放（双线性，BGRA 预乘） ---------------- */

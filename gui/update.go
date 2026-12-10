@@ -34,7 +34,7 @@ func (g *etfGUI) checkUpdateSilent() {
 // 导致「点『是』也被当成取消」。这里用 channel 阻塞等待 UI 线程真正执行完。
 func (g *etfGUI) msgBox(title, text string, style walk.MsgBoxStyle) int {
 	retCh := make(chan int, 1)
-	g.mw.Synchronize(func() {
+	g.uiSync(func() {
 		retCh <- walk.MsgBox(g.mw, title, text, style)
 	})
 	return <-retCh
@@ -82,7 +82,7 @@ func (g *etfGUI) onCheckUpdate() {
 		}
 		// 安装器 2 秒后启动，现在退出自身释放 exe
 		g.logf("[更新] 程序即将退出以完成升级")
-		g.mw.Synchronize(func() { g.mw.Close() })
+		g.uiSync(func() { g.mw.Close() })
 		os.Exit(0)
 	}()
 }

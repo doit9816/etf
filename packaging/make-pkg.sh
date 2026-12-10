@@ -87,8 +87,17 @@ chmod 755 "$MACOS/launch"
 # ad-hoc 代码签名：macOS 15 要求 app 有有效代码身份，否则「屏幕录制」等
 # TCC 权限请求会被系统静默忽略——不弹授权框、应用也不进系统设置列表。
 # 无 Apple Developer 证书时 ad-hop(-s -) 是唯一选择，权限需用户手动授权一次。
+#
+# 关键：顶层 app 必须再单独重签一次，把 designated requirement 写成只绑定
+# identifier、不绑定 cdhash。默认的 ad-hoc requirement 是 `cdhash H"..."`，
+# 而 cdhash 每次构建都变——macOS TCC 记录里存的就是授权那一刻的 csreq，
+# 升级 app 后 cdhash 对不上，CGPreflightScreenCaptureAccess() 恒返回 false，
+# 表现为「系统设置里权限明明开着，每次点截图还是提示需要授权」。
 if command -v codesign >/dev/null 2>&1; then
   codesign --force --deep --sign - "$APP" 2>/dev/null || echo "警告: ad-hoc 签名失败，权限弹窗可能不出现"
+  codesign --force --sign - --identifier "$IDENT" \
+    --requirements "=designated => identifier \"$IDENT\"" "$APP" 2>/dev/null \
+    || echo "警告: identifier 绑定签名失败，升级后 TCC 权限可能失效"
 fi
 
 # 安装后脚本：命令行入口 + 卸载脚本

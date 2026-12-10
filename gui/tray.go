@@ -179,7 +179,7 @@ func (g *etfGUI) buildTrayMenu() {
 
 // showWindow: 还原并激活主窗口（托盘点击 / 二次启动都走这里）
 func (g *etfGUI) showWindow() {
-	g.mw.Synchronize(func() {
+	g.uiSync(func() {
 		hwnd := g.mw.Handle()
 		if win.IsIconic(hwnd) {
 			win.ShowWindow(hwnd, win.SW_RESTORE)
@@ -209,7 +209,7 @@ func (g *etfGUI) hideToTray() {
 func (g *etfGUI) exitApp() {
 	g.exiting = true
 	g.stopShare()
-	g.mw.Synchronize(func() {
+	g.uiSync(func() {
 		if g.ni != nil {
 			g.ni.SetVisible(false)
 			g.ni.Dispose()
@@ -217,7 +217,7 @@ func (g *etfGUI) exitApp() {
 		}
 		g.trayStatus = nil
 	})
-	g.mw.Synchronize(func() { _ = g.mw.Close() })
+	g.uiSync(func() { _ = g.mw.Close() })
 }
 
 // stopShare: 退出前停掉共享服务，避免端口残留
@@ -233,7 +233,7 @@ func (g *etfGUI) stopShare() {
 
 // notify: 仅在窗口不可见时弹气泡，避免前台时打扰
 func (g *etfGUI) notify(title, body string) {
-	g.mw.Synchronize(func() {
+	g.uiSync(func() {
 		if g.ni == nil {
 			return
 		}

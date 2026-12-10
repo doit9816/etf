@@ -330,9 +330,14 @@ func main() {
 	logScroll := container.NewScroll(g.logTE)
 	logScroll.SetMinSize(fyne.NewSize(0, 130))
 
+	// 状态行右侧放「检查更新」按钮：macOS 上主菜单在屏幕顶部菜单栏、窗口里看不到，
+	// 这里留一个可见入口，与 Windows 版「帮助 → 检查更新」功能一致。
+	updateBtn := widget.NewButton("检查更新", g.onCheckUpdate)
+	statusRow := container.NewBorder(nil, nil, nil, updateBtn, g.statusLB)
+
 	w.SetContent(container.NewBorder(
 		codeRow,
-		container.NewVBox(g.statusLB, g.bar, widget.NewSeparator(), widget.NewLabel("日志:"), logScroll),
+		container.NewVBox(statusRow, g.bar, widget.NewSeparator(), widget.NewLabel("日志:"), logScroll),
 		nil, nil,
 		tabs,
 	))

@@ -5,8 +5,6 @@ package main
 
 import (
 	"fmt"
-	"os"
-	"os/exec"
 	"strings"
 	"syscall"
 	"unsafe"
@@ -124,26 +122,10 @@ func kbdProcImpl(nCode int32, wp, lp uintptr) uintptr {
 /* ---------------- Tab 页 ---------------- */
 
 // buildShotTab: 构造「截屏贴图」页（mw.Create 前调用）
+// 保存目录、落盘开关、快捷键都挪到了「设置」页，这里只留动作按钮和截图记录。
 func (g *etfGUI) buildShotTab(cfg guiConfig) TabPage {
-	g.hotLabels = map[int]*walk.Label{}
-	g.hotPtrs = map[int]**walk.Label{}
 	g.shotModel = &shotModel{}
 	g.shotModel.items = listShotFiles(g.sm.shotDir)
-
-	hotChildren := []Widget{}
-	for _, id := range []int{hkShot, hkShotCopy, hkPin, hkPinsHide} {
-		// 用「指向指针的指针」接住 walk 创建的 Label：Create 之后 *p 才有值，
-		// 直接接局部变量会拿到 nil，改完快捷键刷新标签时必崩
-		p := new(*walk.Label)
-		g.hotPtrs[id] = p
-		id := id
-		hotChildren = append(hotChildren,
-			Label{Text: hkNames[id] + ":"},
-			Label{AssignTo: p, Text: g.sm.hotkeys[id]},
-			PushButton{Text: "修改", OnClicked: func() { g.onEditHotkey(id) }},
-			PushButton{Text: "恢复默认", OnClicked: func() { g.onResetHotkey(id) }},
-		)
-	}
 
 	return TabPage{
 		Title: "截屏贴图",
@@ -151,39 +133,15 @@ func (g *etfGUI) buildShotTab(cfg guiConfig) TabPage {
 			Layout: VBox{Margins: Margins{Left: 8, Top: 10, Right: 8, Bottom: 8}, Spacing: 8},
 			Children: []Widget{
 				Composite{
-					Layout: Grid{Columns: 2, Spacing: 8, Margins: Margins{Left: 0, Right: 0}},
-					Children: []Widget{
-						Label{Text: "保存到:"},
-						Composite{
-							Layout: HBox{Margins: Margins{}, Spacing: 6},
-							Children: []Widget{
-								LineEdit{AssignTo: &g.shotDirLE, Text: cfg.ShotDir, CueBanner: shotDirDefault()},
-								PushButton{Text: "浏览…", OnClicked: g.onBrowseShotDir},
-							},
-						},
-					},
-				},
-				Composite{
 					Layout: HBox{Margins: Margins{}, Spacing: 6},
 					Children: []Widget{
 						PushButton{Text: "截屏", OnClicked: func() { g.sm.trigger(hkShot) }},
 						PushButton{Text: "截屏并复制", OnClicked: func() { g.sm.trigger(hkShotCopy) }},
 						PushButton{Text: "贴图", OnClicked: func() { g.sm.trigger(hkPin) }},
 						PushButton{Text: "显示/隐藏贴图", OnClicked: func() { g.sm.trigger(hkPinsHide) }},
-						PushButton{Text: "打开文件夹", OnClicked: g.onOpenShotDir},
 					},
 				},
-				GroupBox{
-					Title:  "全局快捷键（在其他程序界面也能按）",
-					Layout: VBox{Margins: Margins{Left: 10, Top: 8, Right: 10, Bottom: 8}, Spacing: 6},
-					Children: []Widget{
-						Composite{
-							Layout:   Grid{Columns: 4, Spacing: 6, Margins: Margins{Left: 0, Right: 0}},
-							Children: hotChildren,
-						},
-						CheckBox{AssignTo: &g.hotDisableCB, Text: "禁用所有快捷键", Checked: cfg.HotDisabled, OnClicked: g.onHotDisabledToggle},
-					},
-				},
+				Label{Text: "截图默认只复制到剪贴板、不保存文件；需要留档请到「设置」页打开「截图后保存到本地文件」。"},
 				GroupBox{
 					Title:  "截图记录（双击贴图）",
 					Layout: VBox{Margins: Margins{Left: 10, Top: 8, Right: 10, Bottom: 8}, Spacing: 6},
@@ -234,14 +192,8 @@ func (g *etfGUI) shotDir() string {
 	return shotDirDefault()
 }
 
-func (g *etfGUI) onBrowseShotDir() {
-	fd := walk.FileDialog{Title: "选择截图保存目录", InitialDirPath: g.shotDir()}
-	accepted, err := fd.ShowBrowseFolder(g.mw)
-	if err != nil || !accepted || fd.FilePath == "" {
-		return
-	}
-	d := fd.FilePath
-	g.shotDirLE.SetText(d)
+// applyShotDir: 把输入框里的目录落到运行态与配置（手动输入/浏览后都要调）
+func (g *etfGUI) applyShotDir(d string) {
 	g.sm.shotDir = d
 	c := g.currentCfg()
 	c.ShotDir = d
@@ -249,9 +201,34 @@ func (g *etfGUI) onBrowseShotDir() {
 	g.sm.refreshList()
 }
 
+func (g *etfGUI) onBrowseShotDir() {
+	d, ok := pickFolder(g.mw.Handle(), "选择截图保存目录", g.shotDir())
+	if !ok || d == "" {
+		return
+	}
+	g.shotDirLE.SetText(d)
+	g.applyShotDir(d)
+	g.logf("[设置] 截图保存目录已改为 %s", d)
+}
+
 func (g *etfGUI) onOpenShotDir() {
-	os.MkdirAll(g.sm.shotDir, 0o755)
-	exec.Command("explorer", g.sm.shotDir).Start()
+	d := g.shotDir()
+	if d != g.sm.shotDir {
+		g.applyShotDir(d) // 输入框里手改了目录，先落配置再打开
+	}
+	if err := openFolder(d); err != nil {
+		g.logf("[设置] 打开截图目录失败: %v", err)
+		walk.MsgBox(g.mw, "打开文件夹失败", err.Error(), walk.MsgBoxIconWarning)
+		return
+	}
+	g.logf("[设置] 已打开截图目录 %s", d)
+}
+
+func (g *etfGUI) onResetShotDir() {
+	d := shotDirDefault()
+	g.shotDirLE.SetText(d)
+	g.applyShotDir(d)
+	g.logf("[设置] 截图保存目录已恢复默认 %s", d)
 }
 
 func (g *etfGUI) onHotDisabledToggle() {

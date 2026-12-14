@@ -155,17 +155,29 @@ func (e *shotEditor) build(mode shotMode, done chan struct{}) {
 		e.win.Close()
 	}
 
-	saveBtn := widget.NewButton("保存", func() { closeWith(true, false) })
-	saveCopyBtn := widget.NewButton("保存并复制", func() { closeWith(true, true) })
-	if mode == modeCopy {
-		saveCopyBtn.Importance = widget.HighImportance
+	saveFiles := e.g.sm != nil && e.g.sm.saveEnabled()
+	var actions *fyne.Container
+	if saveFiles {
+		saveBtn := widget.NewButton("保存", func() { closeWith(true, false) })
+		saveCopyBtn := widget.NewButton("保存并复制", func() { closeWith(true, true) })
+		if mode == modeCopy {
+			saveCopyBtn.Importance = widget.HighImportance
+		} else {
+			saveBtn.Importance = widget.HighImportance
+		}
+		actions = container.NewHBox(
+			widget.NewButton("取消", func() { closeWith(false, false) }),
+			saveBtn, saveCopyBtn,
+		)
 	} else {
-		saveBtn.Importance = widget.HighImportance
+		// 默认不落盘：唯一输出是剪贴板
+		copyBtn := widget.NewButton("复制到剪贴板", func() { closeWith(true, false) })
+		copyBtn.Importance = widget.HighImportance
+		actions = container.NewHBox(
+			widget.NewButton("取消", func() { closeWith(false, false) }),
+			copyBtn,
+		)
 	}
-	actions := container.NewHBox(
-		widget.NewButton("取消", func() { closeWith(false, false) }),
-		saveBtn, saveCopyBtn,
-	)
 
 	e.win = e.g.app.NewWindow("截图标注")
 	e.win.SetContent(container.NewBorder(bar, container.NewHBox(actions), nil, nil, container.NewCenter(area)))

@@ -144,3 +144,11 @@ func StopDLLInstance() {
 	defer C.free(unsafe.Pointer(n))
 	C.ffi_del(n)
 }
+
+// ffiInstanceAlive: 本进程内是否有组网实例在跑（改连接码时判断是否需要先停旧实例）
+func ffiInstanceAlive() bool {
+	if err := loadFfi(); err != nil {
+		return false
+	}
+	return len(collectFfiInfos()) > 0
+}

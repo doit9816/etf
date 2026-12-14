@@ -69,6 +69,9 @@ func (g *fyneGUI) buildTrayMenu() *fyne.Menu {
 	quitDirectIt.Action = func() {
 		g.exitOnClose = !g.exitOnClose
 		saveCfg(g.currentCfg())
+		if g.exitCloseCB != nil {
+			g.exitCloseCB.SetChecked(g.exitOnClose) // 与「设置」页的同名开关保持一致
+		}
 		if g.exitOnClose {
 			g.logf("[托盘] 已设置：点关闭按钮直接退出（不再驻留%s）", trayLabel)
 		} else {
@@ -138,6 +141,7 @@ func (g *fyneGUI) hideToTray() {
 // （NSMenu 跟踪循环里等主线程），实测窗口和菜单栏图标都消失了、进程却一直挂着。
 // 直接 OS 级退出最干脆：进程一死，in-process 的组网实例、共享服务、托盘图标全都随之释放。
 func (g *fyneGUI) exitApp() {
+	saveCfg(g.currentCfg()) // 退出前把界面上的配置（含连接码）落盘
 	g.stopShare()
 	// 留一点时间让日志/配置落盘，再退出
 	time.AfterFunc(150*time.Millisecond, func() { os.Exit(0) })

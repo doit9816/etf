@@ -26,6 +26,13 @@ type overlayState struct {
 	dimBmp win.HBITMAP
 	oldDim win.HGDIOBJ
 
+	// 后台缓冲：每帧先在它上面合成（暗化背景 + 选区亮度 + 边框 + 尺寸提示），
+	// 再用一次 BitBlt 贴到窗口。窗口 DC 上不再做多步 GDI 绘制，
+	// 也就不会把中间态暴露给 DWM——这是拖动时"一闪一闪"的根因。
+	backDC  win.HDC
+	backBmp win.HBITMAP
+	oldBack win.HGDIOBJ
+
 	dragging bool
 	sx, sy   int32 // 起点（屏幕坐标）
 	cx, cy   int32 // 当前点（屏幕坐标）
@@ -140,12 +147,20 @@ func (m *shotMgr) runOverlay() (*shotSel, bool) {
 	o.oldDim = win.SelectObject(o.dimDC, win.HGDIOBJ(o.dimBmp))
 	win.BitBlt(o.dimDC, 0, 0, vw, vh, o.memDC, 0, 0, win.SRCCOPY)
 	overlayDim(o.dimDC, vw, vh)
+
+	// 后台缓冲：先装好首帧（纯暗化背景），窗口一显示就有完整内容
+	o.backDC = win.CreateCompatibleDC(screenDC)
+	o.backBmp = win.CreateCompatibleBitmap(screenDC, vw, vh)
+	o.oldBack = win.SelectObject(o.backDC, win.HGDIOBJ(o.backBmp))
+	win.BitBlt(o.backDC, 0, 0, vw, vh, o.dimDC, 0, 0, win.SRCCOPY)
+
 	win.ReleaseDC(0, screenDC)
 
 	cls, _ := syscall.UTF16PtrFromString("etf-shot-overlay")
-	// WS_EX_COMPOSITED：DWM 把 WM_PAINT 的多步 GDI 绘制合成到后台缓冲后一次呈现，
-	// 消除拖动选区/窗口显示时"一闪一闪"（自绘窗口直接画屏幕 DC 会捕获到中间态）。
-	hwnd := win.CreateWindowEx(hfWS_EX_TOPMOST|hfWS_EX_TOOLWINDOW|hfWS_EX_COMPOSITED, cls, cls,
+	// 不再用 WS_EX_COMPOSITED：它会让 DWM 每帧整窗重新合成，
+	// 配合局部 InvalidateRect 在部分显卡上反而出现整屏闪动。
+	// 现在自己做后台缓冲（每帧一次 BitBlt 贴图），整帧原子呈现。
+	hwnd := win.CreateWindowEx(hfWS_EX_TOPMOST|hfWS_EX_TOOLWINDOW, cls, cls,
 		hfWS_POPUP, vx, vy, vw, vh, 0, 0, hInst, nil)
 	if hwnd == 0 {
 		o.cleanupDC()
@@ -181,6 +196,12 @@ func (m *shotMgr) runOverlay() (*shotSel, bool) {
 }
 
 func (o *overlayState) cleanupDC() {
+	if o.backDC != 0 {
+		win.SelectObject(o.backDC, o.oldBack)
+		win.DeleteObject(win.HGDIOBJ(o.backBmp))
+		win.DeleteDC(o.backDC)
+		o.backDC, o.backBmp = 0, 0
+	}
 	if o.dimDC != 0 {
 		win.SelectObject(o.dimDC, o.oldDim)
 		win.DeleteObject(win.HGDIOBJ(o.dimBmp))
@@ -415,14 +436,24 @@ func overlayWndProc(hwnd, msg, wp, lp uintptr) (ret uintptr) {
 	return win.DefWindowProc(win.HWND(hwnd), mid, wp, lp)
 }
 
-// paint: 预渲染暗化背景（一次 BitBlt）→ 选区恢复亮度 → 边框 + 尺寸提示。
-// 暗化层已在抓屏时合成好，拖动时不再每帧建 DIB/AlphaBlend，消除闪烁。
+// paint: 整帧先在后台缓冲里合成（暗化背景 → 选区恢复亮度 → 边框 + 尺寸提示），
+// 再用一次 BitBlt 贴到窗口。窗口 DC 上永远只有"一步"绘制，
+// 所以拖动时不会把中间态暴露出来（闪烁根因）；同时只处理脏区，
+// 避免每帧整屏 BitBlt 造成的掉帧/抖动。
 func (o *overlayState) paint(hwnd win.HWND) {
 	var ps win.PAINTSTRUCT
 	hdc := win.BeginPaint(hwnd, &ps)
 	defer win.EndPaint(hwnd, &ps)
 
-	win.BitBlt(hdc, 0, 0, o.vw, o.vh, o.dimDC, 0, 0, win.SRCCOPY)
+	rc := ps.RcPaint
+	w, h := rc.Right-rc.Left, rc.Bottom-rc.Top
+	if w <= 0 || h <= 0 || o.backDC == 0 {
+		return
+	}
+	bk := o.backDC
+
+	// 1) 脏区铺暗化背景
+	win.BitBlt(bk, rc.Left, rc.Top, w, h, o.dimDC, rc.Left, rc.Top, win.SRCCOPY)
 
 	if o.hasSel {
 		l, t, r, b := o.selRect()
@@ -431,37 +462,40 @@ func (o *overlayState) paint(hwnd win.HWND) {
 		r -= o.vx
 		b -= o.vy
 		if r > l && b > t {
-			// 选区恢复亮度
-			win.BitBlt(hdc, l, t, r-l, b-t, o.memDC, l, t, win.SRCCOPY)
-			// 边框
+			// 2) 选区恢复亮度
+			win.BitBlt(bk, l, t, r-l, b-t, o.memDC, l, t, win.SRCCOPY)
+			// 3) 边框
 			pen := hfCreatePen(0 /*PS_SOLID*/, 2, win.RGB(255, 96, 96))
-			oldPen := win.SelectObject(hdc, win.HGDIOBJ(pen))
-			oldBrush := win.SelectObject(hdc, win.GetStockObject(win.NULL_BRUSH))
-			win.MoveToEx(hdc, int(l)+1, int(t)+1, nil)
-			win.LineTo(hdc, int32(r)-1, int32(t)+1)
-			win.LineTo(hdc, int32(r)-1, int32(b)-1)
-			win.LineTo(hdc, int32(l)+1, int32(b)-1)
-			win.LineTo(hdc, int32(l)+1, int32(t)+1)
-			win.SelectObject(hdc, oldPen)
-			win.SelectObject(hdc, oldBrush)
+			oldPen := win.SelectObject(bk, win.HGDIOBJ(pen))
+			oldBrush := win.SelectObject(bk, win.GetStockObject(win.NULL_BRUSH))
+			win.MoveToEx(bk, int(l)+1, int(t)+1, nil)
+			win.LineTo(bk, int32(r)-1, int32(t)+1)
+			win.LineTo(bk, int32(r)-1, int32(b)-1)
+			win.LineTo(bk, int32(l)+1, int32(b)-1)
+			win.LineTo(bk, int32(l)+1, int32(t)+1)
+			win.SelectObject(bk, oldPen)
+			win.SelectObject(bk, oldBrush)
 			win.DeleteObject(win.HGDIOBJ(pen))
-			// 尺寸提示
+			// 4) 尺寸提示
 			label := utf16Str(itoa(int(r-l)) + " × " + itoa(int(b-t)))
-			var rc win.RECT
-			rc.Left = l + 6
-			rc.Top = t + 6
-			rc.Right = l + 200
-			rc.Bottom = t + 26
+			var tr win.RECT
+			tr.Left = l + 6
+			tr.Top = t + 6
+			tr.Right = l + 200
+			tr.Bottom = t + 26
 			if t < 30 { // 贴顶时提示放到选区内侧
-				rc.Top = t + 8
-				rc.Bottom = rc.Top + 20
+				tr.Top = t + 8
+				tr.Bottom = tr.Top + 20
 			}
-			win.SetTextColor(hdc, win.RGB(255, 255, 255))
-			win.SetBkMode(hdc, win.TRANSPARENT)
-			win.SelectObject(hdc, win.GetStockObject(win.DEFAULT_GUI_FONT))
-			win.DrawTextEx(hdc, label, -1, &rc, hfDT_NOCLIP|hfDT_SINGLELINE|hfDT_NOPREFIX, nil)
+			win.SetTextColor(bk, win.RGB(255, 255, 255))
+			win.SetBkMode(bk, win.TRANSPARENT)
+			win.SelectObject(bk, win.GetStockObject(win.DEFAULT_GUI_FONT))
+			win.DrawTextEx(bk, label, -1, &tr, hfDT_NOCLIP|hfDT_SINGLELINE|hfDT_NOPREFIX, nil)
 		}
 	}
+
+	// 5) 一次性贴到窗口：整帧原子呈现
+	win.BitBlt(hdc, rc.Left, rc.Top, w, h, bk, rc.Left, rc.Top, win.SRCCOPY)
 }
 
 func itoa(n int) string {

@@ -60,7 +60,7 @@ type shotSel struct {
 	bgra   []byte
 	w, h   int
 	sx, sy int32 // 选区在屏幕上的绝对左上角，标注窗口据此贴近选区定位
-	hasPos bool   // sx/sy 是否有效（副屏原点可能为负/零，不能用 0 判断）
+	hasPos bool  // sx/sy 是否有效（副屏原点可能为负/零，不能用 0 判断）
 }
 
 // shotMgr: 模块管理器（全局单例 gShot）
@@ -90,10 +90,24 @@ type shotMgr struct {
 	pinReqs   map[int]string
 	pinReqSeq int
 
-	shotDir string
+	shotDir   string
+	saveFiles bool // 截图是否落盘（默认 false：只复制到剪贴板）
 }
 
 var gShot *shotMgr
+
+// saveEnabled / setSaveFiles: 落盘开关在 UI 线程改、在热键线程读，用 mu 保护
+func (m *shotMgr) saveEnabled() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.saveFiles
+}
+
+func (m *shotMgr) setSaveFiles(v bool) {
+	m.mu.Lock()
+	m.saveFiles = v
+	m.mu.Unlock()
+}
 
 // shotRecover: 截屏模块兜底——任何窗口过程/动作里的 panic 都降级为日志，
 // 不让整个程序退出（windowsgui 下 panic 无输出、直接闪退）
@@ -119,6 +133,7 @@ func newShotMgr(cfg guiConfig) *shotMgr {
 	}
 	m := &shotMgr{
 		shotDir:     dir,
+		saveFiles:   cfg.ShotSave,
 		hotkeys:     map[int]string{},
 		hotDisabled: cfg.HotDisabled,
 		pins:        map[win.HWND]*pinWindow{},
@@ -579,14 +594,32 @@ func (m *shotMgr) doShot(copyToClip bool) {
 		m.g.logf("[截屏] 已取消")
 		return
 	}
+	saveFiles := m.saveEnabled()
 	// 标注编辑（底部工具栏）：取消则整张作废
-	marked, mw, mh, save, doCopy := m.runMarkEditor(sel, copyToClip)
+	marked, mw, mh, save, doCopy := m.runMarkEditor(sel, copyToClip, saveFiles)
 	if !save || marked == nil {
 		m.g.logf("[截屏] 已取消（标注）")
 		return
 	}
 	sel = &shotSel{bgra: marked, w: mw, h: mh}
 	copyToClip = doCopy
+
+	// 贴图兜底：无论落不落盘都记下最近一张
+	m.mu.Lock()
+	m.lastBGRA = sel.bgra
+	m.lastW, m.lastH = sel.w, sel.h
+	m.mu.Unlock()
+
+	if !saveFiles {
+		// 默认不落盘：剪贴板是唯一输出，强制复制（标注窗口的按钮即「复制到剪贴板」）
+		if setClipboardDIB(m.hwnd, sel.bgra, sel.w, sel.h) {
+			m.g.logf("[截屏] 已复制到剪贴板（%d×%d，未保存文件）", sel.w, sel.h)
+		} else {
+			m.g.logf("[截屏] 复制到剪贴板失败（未保存文件，截图已丢弃）")
+		}
+		return
+	}
+
 	path, err := m.savePNG(sel.bgra, sel.w, sel.h)
 	if err != nil {
 		m.g.logf("[截屏] 保存失败: %v", err)
@@ -600,10 +633,6 @@ func (m *shotMgr) doShot(copyToClip bool) {
 			msg += "，复制失败"
 		}
 	}
-	m.mu.Lock()
-	m.lastBGRA = sel.bgra
-	m.lastW, m.lastH = sel.w, sel.h
-	m.mu.Unlock()
 	m.g.logf("%s", msg)
 	m.g.uiSync(func() { m.refreshList() })
 }

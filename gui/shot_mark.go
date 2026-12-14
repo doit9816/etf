@@ -65,6 +65,12 @@ type markEditor struct {
 	oldBmp win.HGDIOBJ
 	bgra   []byte
 
+	// 后台缓冲：整帧（背景+图片+工具栏）先画在它上面，再一次 BitBlt 贴到窗口，
+	// 拖动标注时不会把多步 GDI 绘制的中间态暴露给 DWM（闪烁根因）
+	backDC  win.HDC
+	backBmp win.HBITMAP
+	oldBack win.HGDIOBJ
+
 	w, h         int
 	scale        float64
 	dispW, dispH int32
@@ -97,13 +103,17 @@ type markEditor struct {
 	finished bool
 	save     bool
 	copyNext bool
+
+	// saveFiles=false（默认）：不落盘，按钮只有「取消 / 复制到剪贴板」
+	saveFiles bool
 }
 
 var markWndProcPtr uintptr
 
 // runMarkEditor: 弹出标注编辑器并进入模态循环。
+// saveFiles=false 时不落盘：工具栏只有「取消 / 复制到剪贴板」。
 // 返回值：导出像素 / nil, 宽, 高, 是否保存, 保存后是否复制到剪贴板
-func (m *shotMgr) runMarkEditor(src *shotSel, copyAfter bool) ([]byte, int, int, bool, bool) {
+func (m *shotMgr) runMarkEditor(src *shotSel, copyAfter, saveFiles bool) ([]byte, int, int, bool, bool) {
 	hInst := win.GetModuleHandle(nil)
 	if markWndProcPtr == 0 {
 		markWndProcPtr = syscall.NewCallback(markWndProc)
@@ -118,7 +128,7 @@ func (m *shotMgr) runMarkEditor(src *shotSel, copyAfter bool) ([]byte, int, int,
 	wc.LpszClassName = cn
 	win.RegisterClassEx(&wc)
 
-	ed := &markEditor{m: m, w: src.w, h: src.h, tool: mkPen, colorIndex: 0, barH: 76}
+	ed := &markEditor{m: m, w: src.w, h: src.h, tool: mkPen, colorIndex: 0, barH: 76, saveFiles: saveFiles}
 	if src.hasPos {
 		ed.selX, ed.selY = src.sx, src.sy
 		ed.hasSel = true
@@ -184,6 +194,21 @@ func (m *shotMgr) runMarkEditor(src *shotSel, copyAfter bool) ([]byte, int, int,
 
 	ed.layoutButtons()
 
+	// 后台缓冲（窗口尺寸已确定）
+	{
+		sdc := win.GetDC(0)
+		ed.backDC = win.CreateCompatibleDC(sdc)
+		ed.backBmp = win.CreateCompatibleBitmap(sdc, ed.winW, ed.winH)
+		win.ReleaseDC(0, sdc)
+		if ed.backBmp == 0 {
+			// 申请失败就退回直接绘制，不影响功能
+			win.DeleteDC(ed.backDC)
+			ed.backDC = 0
+		} else {
+			ed.oldBack = win.SelectObject(ed.backDC, win.HGDIOBJ(ed.backBmp))
+		}
+	}
+
 	// 定位：直接在截图原位置显示——窗口左上角对齐选区左上角，
 	// 不弹到右侧/下方/左侧。仅在会跑出屏幕时做最小夹取。
 	x, y := ed.selX, ed.selY
@@ -204,9 +229,9 @@ func (m *shotMgr) runMarkEditor(src *shotSel, copyAfter bool) ([]byte, int, int,
 	if y+ed.winH > vy+vh {
 		y = vy + vh - ed.winH
 	}
-	// WS_EX_COMPOSITED：标注窗口自绘（背景+图片+逐按钮工具栏）走 DWM 双缓冲，
-	// 一次呈现，消除弹出和绘制时"一闪一闪"。
-	hwnd := win.CreateWindowEx(hfWS_EX_TOPMOST|hfWS_EX_TOOLWINDOW|hfWS_EX_COMPOSITED, cn, cn,
+	// 不再用 WS_EX_COMPOSITED（DWM 整窗重合成在部分显卡上会闪），
+	// 改为自己做后台缓冲：整帧合成后一次 BitBlt 贴到窗口。
+	hwnd := win.CreateWindowEx(hfWS_EX_TOPMOST|hfWS_EX_TOOLWINDOW, cn, cn,
 		hfWS_POPUP, x, y, ed.winW, ed.winH, 0, 0, hInst, nil)
 	if hwnd == 0 {
 		ed.release()
@@ -216,8 +241,7 @@ func (m *shotMgr) runMarkEditor(src *shotSel, copyAfter bool) ([]byte, int, int,
 	m.mark = ed
 	defer func() { m.mark = nil }()
 
-	// 先显示再同步绘制首帧：WS_EX_COMPOSITED 隐藏时绘制不进 DWM 合成缓冲，
-	// 显示瞬间会露一帧空白。改为可见后立即 InvalidateRect+UpdateWindow 强制画首帧。
+	// 显示后立即强制画首帧（后台缓冲已就绪，贴图是原子的一步）
 	win.SetWindowPos(hwnd, win.HWND_TOPMOST, x, y, ed.winW, ed.winH, win.SWP_SHOWWINDOW)
 	win.InvalidateRect(hwnd, nil, false)
 	win.UpdateWindow(hwnd)
@@ -252,6 +276,12 @@ func (m *shotMgr) runMarkEditor(src *shotSel, copyAfter bool) ([]byte, int, int,
 }
 
 func (ed *markEditor) release() {
+	if ed.backDC != 0 {
+		win.SelectObject(ed.backDC, ed.oldBack)
+		win.DeleteObject(win.HGDIOBJ(ed.backBmp))
+		win.DeleteDC(ed.backDC)
+		ed.backDC, ed.backBmp = 0, 0
+	}
 	if ed.memDC != 0 && ed.dib != 0 {
 		win.SelectObject(ed.memDC, ed.oldBmp)
 		win.DeleteObject(win.HGDIOBJ(ed.dib))
@@ -287,6 +317,12 @@ func (ed *markEditor) layoutButtons() {
 	ed.btns = append(ed.btns,
 		mkButton{id: mkBtnCancel, x: x, y: y2, w: 56, h: bh, label: "取消", color: -1})
 	x += 56 + gap
+	if !ed.saveFiles {
+		// 不落盘模式：唯一输出是剪贴板
+		ed.btns = append(ed.btns,
+			mkButton{id: mkBtnSave, x: x, y: y2, w: 120, h: bh, label: "复制到剪贴板", color: -1})
+		return
+	}
 	ed.btns = append(ed.btns,
 		mkButton{id: mkBtnSave, x: x, y: y2, w: 56, h: bh, label: "保存", color: -1})
 	x += 56 + gap
@@ -393,18 +429,33 @@ func (ed *markEditor) paint() {
 	hdc := win.BeginPaint(ed.hwnd, &ps)
 	defer win.EndPaint(ed.hwnd, &ps)
 
-	mkFillRect(hdc, win.RECT{Left: 0, Top: 0, Right: ed.winW, Bottom: ed.winH}, 32, 32, 36)
-	win.StretchBlt(hdc, ed.imgOffX, 0, ed.dispW, ed.dispH,
+	// 整帧先画到后台缓冲（申请失败时退回直接画窗口 DC）
+	target := hdc
+	if ed.backDC != 0 {
+		target = ed.backDC
+	}
+
+	mkFillRect(target, win.RECT{Left: 0, Top: 0, Right: ed.winW, Bottom: ed.winH}, 32, 32, 36)
+	win.StretchBlt(target, ed.imgOffX, 0, ed.dispW, ed.dispH,
 		ed.memDC, 0, 0, int32(ed.w), int32(ed.h), win.SRCCOPY)
 	// 图片边框四边都要画出来：顶边用 0（原来 -1 落在客户区外被裁掉，顶部看着没边界）
-	mkStrokeRect(hdc, win.RECT{Left: ed.imgOffX - 1, Top: 0, Right: ed.imgOffX + ed.dispW, Bottom: ed.dispH},
+	mkStrokeRect(target, win.RECT{Left: ed.imgOffX - 1, Top: 0, Right: ed.imgOffX + ed.dispW, Bottom: ed.dispH},
 		70, 70, 78, 1)
 
-	ed.paintBar(hdc)
+	ed.paintBar(target)
 
 	// 整个标注窗口外边框：深色背景贴着截图时边界不清，画一圈细线明确窗口范围
-	mkStrokeRect(hdc, win.RECT{Left: 0, Top: 0, Right: ed.winW, Bottom: ed.winH},
+	mkStrokeRect(target, win.RECT{Left: 0, Top: 0, Right: ed.winW, Bottom: ed.winH},
 		90, 90, 98, 1)
+
+	// 一次性把脏区贴到窗口：整帧原子呈现
+	if ed.backDC != 0 {
+		rc := ps.RcPaint
+		if rc.Right > rc.Left && rc.Bottom > rc.Top {
+			win.BitBlt(hdc, rc.Left, rc.Top, rc.Right-rc.Left, rc.Bottom-rc.Top,
+				ed.backDC, rc.Left, rc.Top, win.SRCCOPY)
+		}
+	}
 }
 
 func (ed *markEditor) paintBar(hdc win.HDC) {

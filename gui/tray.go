@@ -162,6 +162,9 @@ func (g *etfGUI) buildTrayMenu() {
 	quit.Triggered().Attach(func() {
 		g.exitOnClose = quit.Checked()
 		saveCfg(g.currentCfg())
+		if g.exitCloseCB != nil {
+			g.exitCloseCB.SetChecked(g.exitOnClose) // 与「设置」页的同名开关保持一致
+		}
 		if g.exitOnClose {
 			g.logf("[托盘] 已设置：点关闭按钮直接退出（不再驻留托盘）")
 		} else {
@@ -205,9 +208,10 @@ func (g *etfGUI) hideToTray() {
 	g.logf("[托盘] 已最小化到系统托盘（后台继续接收文件）")
 }
 
-// exitApp: 真正退出（停共享 → 收托盘图标 → 关窗口 → Run 返回）
+// exitApp: 真正退出（存配置 → 停共享 → 收托盘图标 → 关窗口 → Run 返回）
 func (g *etfGUI) exitApp() {
 	g.exiting = true
+	saveCfg(g.currentCfg()) // 退出前把界面上的配置（含连接码）落盘
 	g.stopShare()
 	g.uiSync(func() {
 		if g.ni != nil {

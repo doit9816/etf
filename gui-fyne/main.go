@@ -1,5 +1,5 @@
 // etf-fyne - etf 跨平台图形界面（macOS / Linux / Windows 通用）。
-// 功能与 Windows 的 walk 版一致：填文件接收码 → 连接网络 → 拖文件/选文件发送，
+// 功能与 Windows 的 walk 版一致：填连接码 → 连接网络 → 拖文件/选文件发送，
 // 同时开启接收监听。macOS/Linux 运行需 sudo/root（创建虚拟网卡）。
 package main
 
@@ -46,6 +46,7 @@ type guiConfig struct {
 
 	// 截屏贴图
 	ShotDir     string `json:"shot_dir,omitempty"`
+	ShotSave    bool   `json:"shot_save,omitempty"` // 截图是否落盘（默认 false=只复制到剪贴板）
 	HotShot     string `json:"hot_shot,omitempty"`
 	HotShotCopy string `json:"hot_shot_copy,omitempty"`
 	HotPin      string `json:"hot_pin,omitempty"`
@@ -112,10 +113,14 @@ type fyneGUI struct {
 	// 截屏贴图
 	sm         *shotMgr
 	shotDirLE  *widget.Entry
+	shotSaveCB *widget.Check
 	shotList   *widget.List
 	shotItems  []string
 	hotLBs     map[int]*widget.Label
 	hotDisable *widget.Check
+
+	// 设置页
+	exitCloseCB *widget.Check
 
 	// 托盘
 	app           fyne.App
@@ -132,8 +137,20 @@ type fyneGUI struct {
 	peers     []core.PeerInfo
 	receiver  *core.ReceiveListener
 	localVIP  string
+	code      string        // 连接码快照：输入框变化时在主线程更新，供后台协程安全读取
+	netName   string        // 当前已组网所用的连接码（用于判断改码后是否需要重新组网）
+	cfgReady  bool          // 控件全部创建完成（此前不把改动写回配置，避免清空未赋值字段）
 	pollDone  chan struct{} // 关闭即停止设备自动刷新轮询
 	pollStart bool          // 防止重复启动轮询协程
+}
+
+// codeText: 当前连接码快照。
+// 后台协程不能直接读 Fyne 控件（跨线程读会拿到脏值/中间态，正是
+// 「连接码莫名其妙被换成别的」的来源），统一读这份快照。
+func (g *fyneGUI) codeText() string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.code
 }
 
 // ui: 把 UI 更新调度到主线程（后台协程也安全）
@@ -183,6 +200,7 @@ func main() {
 	cfg := loadCfg()
 	g.exitOnClose = cfg.ExitOnClose
 	g.shareOn = cfg.ShareOn
+	g.code = cfg.Name // 连接码快照初值；输入框变化时由 OnChanged 同步
 	// 文件日志：按天滚动，保留 7 天
 	openLogFile()
 	writeLog("===== etf 快传启动 =====")
@@ -204,11 +222,24 @@ func main() {
 		g.syncMountBtns()
 	}()
 
-	g.statusLB = widget.NewLabel("就绪。填好文件接收码 → 点「连接」→ 拖文件即发。")
+	g.statusLB = widget.NewLabel("就绪。填好连接码 → 点「连接」→ 拖文件即发。")
 	g.statusLB.Wrapping = fyne.TextWrapWord
 	g.nameLE = widget.NewEntry()
-	g.nameLE.PlaceHolder = "与对方约定一致的接收码"
+	g.nameLE.PlaceHolder = "与对方约定一致的连接码"
 	g.nameLE.Text = cfg.Name
+	// 连接码一改就更新快照并落盘——否则改了码不做其它操作就退出，重开会变回旧码
+	g.nameLE.OnChanged = func(s string) {
+		code := strings.TrimSpace(s)
+		g.mu.Lock()
+		changed := g.code != code
+		g.code = code
+		ready := g.cfgReady
+		g.mu.Unlock()
+		// 控件还没全部创建完时不要写配置，否则会把尚未赋值的字段清空
+		if changed && ready {
+			saveCfg(g.currentCfg())
+		}
+	}
 	g.saveLE = widget.NewEntry()
 	g.saveLE.PlaceHolder = "默认: ~/" + filepath.Base(dlDirOf())
 	g.saveLE.Text = cfg.SaveDir
@@ -232,15 +263,15 @@ func main() {
 	g.bar = widget.NewProgressBar()
 	g.shareBtn = widget.NewButton(shareStartTx, g.onShareToggle)
 
-	// 顶部：文件接收码（两个功能共用）+ 一键连接/断开
+	// 顶部：连接码（两个功能共用）+ 一键连接/断开
 	g.connectBtn = widget.NewButton("连接", g.onConnectToggle)
-	codeRow := container.NewBorder(nil, nil, widget.NewLabel("文件接收码:"), g.connectBtn, g.nameLE)
+	codeRow := container.NewBorder(nil, nil, widget.NewLabel("连接码:"), g.connectBtn, g.nameLE)
 
 	// Tab 1：文件互传
 	dirRow := container.NewBorder(nil, nil, widget.NewLabel("接收目录:"), widget.NewButton("浏览…", g.onBrowseDir), g.saveLE)
 	peerRow := container.NewBorder(nil, nil, widget.NewLabel("发送给:"), widget.NewButton("刷新设备", g.onRefresh), g.peerSel)
 
-	// 拖拽区：铺满 tab 剩余空间，提示居中、按钮贴底
+	// 拖拽区：固定一个不大的高度（默认会被撑满整个 tab，把其它内容挤出屏幕）
 	dropHint := widget.NewLabel("⇩ 把文件拖进本窗口任意位置，松手即发送 ⇩")
 	dropHint.TextStyle = fyne.TextStyle{Bold: true}
 	dropHint.Alignment = fyne.TextAlignCenter
@@ -250,6 +281,7 @@ func main() {
 	dropRect.CornerRadius = 8
 	dropRect.StrokeColor = color.NRGBA{R: 0, G: 0, B: 0, A: 45}
 	dropRect.StrokeWidth = 2
+	dropRect.SetMinSize(fyne.NewSize(0, 150)) // 拖拽区高度上限：不再吞掉整页空间
 	dropInner := container.NewBorder(
 		nil,
 		container.NewPadded(widget.NewButton("选择文件发送…", g.onBrowse)),
@@ -257,9 +289,8 @@ func main() {
 		container.NewCenter(container.NewVBox(dropHint, dropSub)),
 	)
 	dropArea := container.NewStack(dropRect, container.NewPadded(dropInner))
-	tabFile := container.NewBorder(
-		container.NewVBox(dirRow, peerRow, widget.NewSeparator()),
-		nil, nil, nil, dropArea,
+	tabFile := container.NewVBox(
+		dirRow, peerRow, widget.NewSeparator(), dropArea,
 	)
 
 	// Tab 2：磁盘共享
@@ -325,6 +356,7 @@ func main() {
 		container.NewTabItem("磁盘共享", tabShare),
 		container.NewTabItem("剪贴板同步", tabClip),
 		container.NewTabItem("截屏贴图", g.buildShotTab(cfg)),
+		container.NewTabItem("设置", g.buildSettingsTab(cfg)),
 	)
 
 	logScroll := container.NewScroll(g.logTE)
@@ -335,11 +367,15 @@ func main() {
 	updateBtn := widget.NewButton("检查更新", g.onCheckUpdate)
 	statusRow := container.NewBorder(nil, nil, nil, updateBtn, g.statusLB)
 
+	// Tab 区整体放进滚动容器：任何一个 Tab 的最小高度都不再把窗口撑到接近满屏
+	// （此前窗口被撑到 620×935，拖拽区吃掉大半屏，底部状态栏/日志被挤出可视范围）。
+	tabsScroll := container.NewScroll(tabs)
+
 	w.SetContent(container.NewBorder(
 		codeRow,
 		container.NewVBox(statusRow, g.bar, widget.NewSeparator(), widget.NewLabel("日志:"), logScroll),
 		nil, nil,
-		tabs,
+		tabsScroll,
 	))
 
 	// 整个窗口作为拖放区域
@@ -374,7 +410,7 @@ func main() {
 		}()
 	}
 
-	// 启动自动连接：接收码已配置时，打开窗口即自动组网并搜索设备
+	// 启动自动连接：连接码已配置时，打开窗口即自动组网并搜索设备
 	if cfg.Name != "" {
 		go func() {
 			time.Sleep(800 * time.Millisecond) // 等 Fyne 主循环起来再投递 UI 调用
@@ -405,27 +441,43 @@ func main() {
 		}()
 	}
 
+	g.cfgReady = true // 控件全部就绪后才允许把连接码等改动写回配置
 	w.ShowAndRun()
 }
 
-// validateSoft: 校验接收码
+// validateSoft: 校验连接码
 func (g *fyneGUI) validateSoft() (name string, ok bool) {
-	if g.nameLE.Text == "" {
-		g.setStatus("请先填写文件接收码")
+	name = g.codeText()
+	if name == "" {
+		g.setStatus("请先填写连接码")
 		return "", false
 	}
-	return g.nameLE.Text, true
+	return name, true
 }
 
-// ensureNet: 确保已组网（只组一次），并顺带开启接收监听
+// ensureNet: 确保已组网，并顺带开启接收监听。
+// 连接码没变时只组一次；码变了必须重新组网，否则会继续待在旧网络里。
 func (g *fyneGUI) ensureNet(name string) error {
 	// 用 localVIP 判是否已连接（而非 receiver）：接收端口被占时 receiver 可能为 nil，
 	// 若据此判未连接会反复重跑组网、刷屏「已连接/端口占用」日志
 	g.mu.Lock()
 	already := g.localVIP != ""
+	prev := g.netName
 	g.mu.Unlock()
-	if already {
+	if already && prev == name {
 		return nil
+	}
+	if already {
+		g.logf("[网络] 连接码已变更（%s → %s），重新组网…", prev, name)
+		// 共享与剪贴板同步都绑在旧网络的虚拟 IP 上，必须先停掉
+		g.stopShare()
+		g.shareOn = false
+		g.ui(func() { g.shareBtn.SetText(shareStartTx) })
+		g.stopClipSync()
+		g.stopPolling()
+		g.mu.Lock()
+		g.peers = nil
+		g.mu.Unlock()
 	}
 	vip, err := core.EnsureNetwork(name, core.DefaultSecret, nil, 3, "", func(s string) { g.logf("%s", s) })
 	if err != nil {
@@ -433,6 +485,7 @@ func (g *fyneGUI) ensureNet(name string) error {
 	}
 	g.mu.Lock()
 	g.localVIP = vip
+	g.netName = name
 	g.mu.Unlock()
 
 	rl, err := core.StartReceiver(defaultPort, g.recvDir(), func(msg string) {
@@ -476,6 +529,14 @@ func (g *fyneGUI) syncConnectBtn() {
 // onConnectToggle: 未连接则连接，已连接则断开
 func (g *fyneGUI) onConnectToggle() {
 	if g.isConnected() {
+		g.mu.Lock()
+		cur := g.netName
+		g.mu.Unlock()
+		if code := g.codeText(); code != "" && code != cur {
+			g.logf("[网络] 连接码已改为 %s，按新码重新连接…", code)
+			g.onConnectOnly()
+			return
+		}
 		g.onDisconnect()
 		return
 	}
@@ -503,6 +564,7 @@ func (g *fyneGUI) onDisconnect() {
 		rl := g.receiver
 		g.receiver = nil
 		g.localVIP = ""
+		g.netName = ""
 		g.peers = nil
 		g.mu.Unlock()
 
@@ -585,7 +647,7 @@ func (g *fyneGUI) refreshPeers() {
 
 	if len(peers) == 0 {
 		g.setStatus("未发现设备：确认对方已连接网络（点「连接」）")
-		g.logf("[发现] 未发现设备。对方需连接同一接收码的网络")
+		g.logf("[发现] 未发现设备。对方需连接同一连接码的网络")
 	} else if len(peers) == 1 {
 		g.setStatus("已发现 1 台设备，默认选中，可直接发送或挂载")
 		g.logf("[发现] 已发现 1 台设备，自动选中: %s", displayOf(peers[0]))
@@ -993,9 +1055,8 @@ func (g *fyneGUI) syncMountBtns() {
 // currentCfg: 汇总界面上所有配置项，避免各处只写局部字段而覆盖丢失其他项
 func (g *fyneGUI) currentCfg() guiConfig {
 	c := guiConfig{}
-	if g.nameLE != nil {
-		c.Name = g.nameLE.Text
-	}
+	// 连接码读快照：currentCfg 会在后台协程里被调用，不能跨线程读控件
+	c.Name = g.codeText()
 	if g.peerSel != nil {
 		c.Target = g.peerSel.Selected
 	}
@@ -1028,6 +1089,7 @@ func (g *fyneGUI) currentCfg() guiConfig {
 		c.HotPin = g.sm.hotkeys[hkPin]
 		c.HotPinsHide = g.sm.hotkeys[hkPinsHide]
 		c.HotDisabled = g.sm.disabled
+		c.ShotSave = g.sm.saveEnabled()
 	}
 	c.ExitOnClose = g.exitOnClose
 	c.ShareOn = g.shareOn

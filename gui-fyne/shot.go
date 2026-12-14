@@ -18,6 +18,7 @@ import (
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
+	"fyne.io/fyne/v2/storage"
 	"fyne.io/fyne/v2/widget"
 )
 
@@ -50,6 +51,9 @@ type shotMgr struct {
 	dir     string
 	hotkeys map[int]string
 
+	// saveFiles: 截图是否落盘（默认 false：只复制到剪贴板）
+	saveFiles bool
+
 	mu       sync.Mutex
 	busy     bool
 	hidden   bool
@@ -57,7 +61,7 @@ type shotMgr struct {
 }
 
 func newShotMgr(g *fyneGUI, cfg guiConfig) *shotMgr {
-	s := &shotMgr{g: g, hotkeys: map[int]string{}, disabled: cfg.HotDisabled}
+	s := &shotMgr{g: g, hotkeys: map[int]string{}, disabled: cfg.HotDisabled, saveFiles: cfg.ShotSave}
 	s.dir = strings.TrimSpace(cfg.ShotDir)
 	if s.dir == "" {
 		s.dir = shotDirDefault()
@@ -91,6 +95,19 @@ func shotDirDefault() string {
 	return filepath.Join(home, "Pictures", "etf-shots")
 }
 
+// saveEnabled / setSaveFiles: 落盘开关在 UI 线程改、在截屏协程读，用 mu 保护
+func (s *shotMgr) saveEnabled() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.saveFiles
+}
+
+func (s *shotMgr) setSaveFiles(v bool) {
+	s.mu.Lock()
+	s.saveFiles = v
+	s.mu.Unlock()
+}
+
 // shotDir: 当前保存目录（输入框优先）
 func (s *shotMgr) shotDir() string {
 	if s.g.shotDirLE != nil {
@@ -104,16 +121,7 @@ func (s *shotMgr) shotDir() string {
 /* ---------------- Tab 页 ---------------- */
 
 func (g *fyneGUI) buildShotTab(cfg guiConfig) fyne.CanvasObject {
-	g.hotLBs = map[int]*widget.Label{}
-
-	// 保存目录
-	g.shotDirLE = widget.NewEntry()
-	g.shotDirLE.SetText(cfg.ShotDir)
-	g.shotDirLE.SetPlaceHolder(g.sm.dir)
-	dirRow := container.NewBorder(nil, nil, widget.NewLabel("保存到:"),
-		widget.NewButton("浏览…", g.onBrowseShotDir), g.shotDirLE)
-
-	// 按钮行
+	// 按钮行（保存目录、落盘开关、快捷键都在「设置」页）
 	btns := container.NewGridWithColumns(3,
 		widget.NewButton("截屏", func() { g.sm.captureMode(modeAnnotate) }),
 		widget.NewButton("截屏并复制", func() { g.sm.captureMode(modeCopy) }),
@@ -123,23 +131,8 @@ func (g *fyneGUI) buildShotTab(cfg guiConfig) fyne.CanvasObject {
 		widget.NewButton("打开文件夹", g.onOpenShotDir),
 	)
 
-	// 全局快捷键
-	hotRows := container.NewVBox()
-	for _, id := range []int{hkShot, hkShotCopy, hkPin, hkPinsHide} {
-		lbl := widget.NewLabel(g.sm.hotkeys[id])
-		g.hotLBs[id] = lbl
-		id := id
-		hotRows.Add(container.NewBorder(nil, nil,
-			container.NewHBox(widget.NewLabel(hkNames[id]+":"), minWidth(lbl, 110)),
-			container.NewHBox(
-				widget.NewButton("修改", func() { g.onEditHotkey(id) }),
-				widget.NewButton("恢复默认", func() { g.onResetHotkey(id) }),
-			),
-		))
-	}
-	g.hotDisable = widget.NewCheck("禁用所有快捷键", func(on bool) { g.onHotDisableToggle(on) })
-	g.hotDisable.SetChecked(cfg.HotDisabled)
-	hotBox := widget.NewCard("全局快捷键（在其他程序里也能按）", "修改后立即生效，存进配置", container.NewVBox(hotRows, g.hotDisable))
+	hint := widget.NewLabel("截图默认只复制到剪贴板、不保存文件；需要留档请到「设置」页打开「截图后保存到本地文件」。")
+	hint.Wrapping = fyne.TextWrapWord
 
 	// 截图记录
 	g.shotList = widget.NewList(
@@ -163,7 +156,7 @@ func (g *fyneGUI) buildShotTab(cfg guiConfig) fyne.CanvasObject {
 	clearBtn := widget.NewButton("清空记录（删除截图文件）", g.onClearShots)
 
 	return container.NewBorder(
-		container.NewVBox(dirRow, btns, hotBox),
+		container.NewVBox(btns, hint),
 		container.NewVBox(clearBtn),
 		nil, nil, listBox,
 	)
@@ -173,28 +166,82 @@ func minWidth(o fyne.CanvasObject, w float32) fyne.CanvasObject {
 	return container.NewGridWrap(fyne.NewSize(w, o.MinSize().Height), o)
 }
 
+// applyShotDir: 把目录落到运行态与配置（浏览 / 手动输入 / 恢复默认都走这里）
+func (g *fyneGUI) applyShotDir(d string) {
+	g.sm.dir = d
+	os.MkdirAll(d, 0o755)
+	c := g.currentCfg()
+	c.ShotDir = d
+	saveCfg(c)
+	g.reloadShotList()
+}
+
 func (g *fyneGUI) onBrowseShotDir() {
+	start := g.sm.shotDir()
 	d := dialog.NewFolderOpen(func(u fyne.ListableURI, err error) {
 		if err != nil || u == nil {
 			return
 		}
-		g.shotDirLE.SetText(u.Path())
-		g.sm.dir = u.Path()
-		os.MkdirAll(u.Path(), 0o755)
-		c := g.currentCfg()
-		c.ShotDir = u.Path()
-		saveCfg(c)
-		g.reloadShotList()
-		g.logf("[截图] 保存目录: %s", u.Path())
+		p := u.Path()
+		g.shotDirLE.SetText(p)
+		g.applyShotDir(p)
+		g.logf("[设置] 截图保存目录已改为 %s", p)
 	}, g.w)
-	d.Resize(fyne.NewSize(700, 500))
+	d.SetTitleText("选择截图保存目录")
+	d.SetConfirmText("选择")
+	d.SetDismissText("取消")
+	// 从当前目录起步；列表首项是上级目录，可以一直往上翻
+	if lister, err := storage.ListerForURI(storage.NewFileURI(start)); err == nil {
+		d.SetLocation(lister)
+	}
+	d.Resize(fyne.NewSize(760, 560))
 	d.Show()
 }
 
 func (g *fyneGUI) onOpenShotDir() {
 	dir := g.sm.shotDir()
-	os.MkdirAll(dir, 0o755)
-	exec.Command("open", dir).Start()
+	if dir != g.sm.dir {
+		g.applyShotDir(dir) // 输入框里手改了目录，先落配置再打开
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		g.logf("[设置] 创建截图目录失败: %v", err)
+		dialog.ShowError(err, g.w)
+		return
+	}
+	if err := openFolder(dir); err != nil {
+		g.logf("[设置] 打开截图目录失败: %v", err)
+		dialog.ShowError(err, g.w)
+		return
+	}
+	g.logf("[设置] 已打开截图目录 %s", dir)
+}
+
+func (g *fyneGUI) onResetShotDir() {
+	d := shotDirDefault()
+	g.shotDirLE.SetText(d)
+	g.applyShotDir(d)
+	g.logf("[设置] 截图保存目录已恢复默认 %s", d)
+}
+
+// openFolder: 用系统默认程序打开目录。
+// 优先绝对路径 /usr/bin/open（GUI 进程的 PATH 里未必有 /usr/bin，直接 exec.Command("open")
+// 可能静默失败，表现为点了「打开文件夹」没反应）；失败再退到 PATH 里的 open / xdg-open。
+func openFolder(dir string) error {
+	if strings.TrimSpace(dir) == "" {
+		return os.ErrInvalid
+	}
+	var lastErr error
+	for _, bin := range []string{"/usr/bin/open", "open", "xdg-open"} {
+		if bin == "" {
+			continue
+		}
+		if err := exec.Command(bin, dir).Run(); err == nil {
+			return nil
+		} else {
+			lastErr = err
+		}
+	}
+	return lastErr
 }
 
 func (g *fyneGUI) onClearShots() {
@@ -340,8 +387,27 @@ func (s *shotMgr) captureMode(mode shotMode) {
 	}()
 }
 
-// finish: 保存并按 mode 复制 / 贴图
+// finish: 按设置决定是否落盘；不落盘时只复制到剪贴板
 func (s *shotMgr) finish(img image.Image, mode shotMode) {
+	if !s.saveEnabled() {
+		// 默认不落盘：临时文件 → 剪贴板 → 删除临时文件
+		tmp, err := s.writeTempPNG(img)
+		if err != nil {
+			s.g.setStatus("截图处理失败: " + err.Error())
+			s.g.logf("[截图] 写临时文件失败: %v", err)
+			return
+		}
+		defer os.Remove(tmp)
+		if err := platformCopyImage(tmp); err != nil {
+			s.g.logf("[截图] 复制到剪贴板失败: %v", err)
+			s.g.setStatus("复制到剪贴板失败: " + err.Error())
+			return
+		}
+		s.g.logf("[截图] 已复制到剪贴板（未保存文件）")
+		s.g.setStatus("截图已复制到剪贴板（未保存文件）")
+		return
+	}
+
 	path, err := s.save(img)
 	if err != nil {
 		s.g.setStatus("保存失败: " + err.Error())
@@ -360,6 +426,21 @@ func (s *shotMgr) finish(img image.Image, mode shotMode) {
 		s.pinFile(path)
 	}
 	s.g.setStatus("截图完成: " + filepath.Base(path))
+}
+
+// writeTempPNG: 把截图写到系统临时目录（给剪贴板用，用完即删）
+func (s *shotMgr) writeTempPNG(img image.Image) (string, error) {
+	path := filepath.Join(os.TempDir(), fmt.Sprintf("etf-shot-clip-%d.png", time.Now().UnixNano()))
+	f, err := os.Create(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	if err := png.Encode(f, img); err != nil {
+		os.Remove(path)
+		return "", err
+	}
+	return path, nil
 }
 
 func (s *shotMgr) save(img image.Image) (string, error) {

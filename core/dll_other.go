@@ -20,3 +20,6 @@ func InstanceInfos() map[string]string { return nil }
 
 // peersFromRoutes: 非 DLL 平台无路由表可读
 func peersFromRoutes(selfIP string) []PeerInfo { return nil }
+
+// ffiInstanceAlive: 非 DLL 平台恒为 false
+func ffiInstanceAlive() bool { return false }

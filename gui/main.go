@@ -1,6 +1,6 @@
 //go:build windows
 
-// etf-gui - etf 图形界面版：填文件接收码，连接后自动发现网络里的
+// etf-gui - etf 图形界面版：填连接码，连接后自动发现网络里的
 // 可发送节点（运行 etf receive 的对端），下拉选择，文件拖进窗口即发送。
 // 组网逻辑复用 core（etfnet.dll 进程内组网优先，外部核心兜底），
 // 同时自动开启接收监听，本机也能接收对方发来的文件。
@@ -59,6 +59,7 @@ type guiConfig struct {
 	HotPinsHide string `json:"hot_pins_hide,omitempty"` // 显示/隐藏贴图（默认 Shift+F3）
 	HotDisabled bool   `json:"hot_disabled,omitempty"`  // 禁用全部热键
 	ShotDir     string `json:"shot_dir,omitempty"`      // 截图保存目录
+	ShotSave    bool   `json:"shot_save,omitempty"`     // 截图是否落盘（默认 false=只复制到剪贴板）
 	ClipSync    bool   `json:"clip_sync,omitempty"`     // 剪贴板同步开关：重启后自动恢复
 }
 
@@ -78,7 +79,7 @@ func loadCfg() guiConfig {
 		json.Unmarshal(b, &c)
 	}
 	if c.Secret == "" {
-		c.Secret = core.DefaultSecret // 未配置时用内置固定秘钥，用户只需填接收码
+		c.Secret = core.DefaultSecret // 未配置时用内置固定秘钥，用户只需填连接码
 	}
 	return c
 }
@@ -116,11 +117,15 @@ type etfGUI struct {
 	// 截屏贴图
 	sm           *shotMgr
 	shotDirLE    *walk.LineEdit
+	shotSaveCB   *walk.CheckBox
 	shotTable    *walk.TableView
 	shotModel    *shotModel
 	hotLabels    map[int]*walk.Label
 	hotPtrs      map[int]**walk.Label // Create 期间接控件，之后回填 hotLabels
 	hotDisableCB *walk.CheckBox
+
+	// 设置页
+	exitCloseCB *walk.CheckBox
 
 	// 托盘
 	ni            *walk.NotifyIcon
@@ -137,8 +142,39 @@ type etfGUI struct {
 	peers     []core.PeerInfo
 	receiver  *core.ReceiveListener
 	localVIP  string
+	code      string        // 连接码快照：输入框变化时在 UI 线程更新，供后台线程安全读取
+	netName   string        // 当前已组网所用的连接码（用于判断改码后是否需要重新组网）
+	cfgReady  bool          // 控件全部创建完成（此前不把改动写回配置，避免清空未赋值字段）
 	pollDone  chan struct{} // 关闭即停止设备自动刷新轮询
 	pollStart bool          // 防止重复启动轮询协程
+}
+
+// codeText: 当前连接码快照。
+// 后台 goroutine 不能直接读 walk 控件（跨线程读会拿到脏值/中间态，
+// 正是「连接码莫名其妙被换成别的」的来源），统一读这份快照。
+func (g *etfGUI) codeText() string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.code
+}
+
+// onCodeChanged: 连接码输入框内容变化（UI 线程）。
+// 立即更新快照并落盘——否则改了码不做其它操作就退出，重开会变回旧码。
+func (g *etfGUI) onCodeChanged() {
+	if g.nameLE == nil {
+		return
+	}
+	s := strings.TrimSpace(g.nameLE.Text())
+	g.mu.Lock()
+	changed := g.code != s
+	g.code = s
+	ready := g.cfgReady
+	g.mu.Unlock()
+	// 控件还没全部创建完时不要写配置，否则会把尚未赋值的字段清空
+	if !changed || !ready {
+		return
+	}
+	saveCfg(g.currentCfg())
 }
 
 // uiSync: 把 UI 更新投递到 walk UI 线程，并兜底闭包内的 panic。
@@ -209,6 +245,7 @@ func main() {
 	cfg := loadCfg()
 	g.exitOnClose = cfg.ExitOnClose
 	g.shareOn = cfg.ShareOn
+	g.code = cfg.Name // 连接码快照初值；输入框变化时由 onCodeChanged 同步
 	// 文件日志：按天滚动，保留 7 天
 	openLogFile()
 	// 主线程（walk UI 消息循环）panic 兜底：UI 回调的 panic 不属于任何
@@ -244,15 +281,15 @@ func main() {
 			Action{Text: "关于", OnTriggered: g.onAbout},
 		},
 		Children: []Widget{
-			// 全局：文件接收码（两个功能共用）+ 一键连接
+			// 全局：连接码（两个功能共用）+ 一键连接
 			Composite{
 				Layout: Grid{Columns: 2, Spacing: 8, Margins: Margins{Left: 0, Right: 0}},
 				Children: []Widget{
-					Label{Text: "文件接收码:"},
+					Label{Text: "连接码:"},
 					Composite{
 						Layout: HBox{Margins: Margins{}, Spacing: 6},
 						Children: []Widget{
-							LineEdit{AssignTo: &g.nameLE, CueBanner: "与对方约定一致的接收码", Text: cfg.Name},
+							LineEdit{AssignTo: &g.nameLE, CueBanner: "与对方约定一致的连接码", Text: cfg.Name, OnTextChanged: g.onCodeChanged},
 							PushButton{AssignTo: &g.connectBtn, Text: "连接", MinSize: Size{Width: 76}, MaxSize: Size{Width: 76}, OnClicked: g.onConnectToggle},
 						},
 					},
@@ -383,9 +420,10 @@ func main() {
 						},
 					},
 					g.buildShotTab(cfg),
+					g.buildSettingsTab(cfg),
 				},
 			},
-			Label{AssignTo: &g.statusLB, Text: "就绪。填好文件接收码 → 点「连接」→ 拖文件即发。"},
+			Label{AssignTo: &g.statusLB, Text: "就绪。填好连接码 → 点「连接」→ 拖文件即发。"},
 			ProgressBar{AssignTo: &g.bar, MinValue: 0, MaxValue: 100, MinSize: Size{Height: 12}},
 			GroupBox{
 				Title:  "日志",
@@ -400,19 +438,29 @@ func main() {
 		walk.MsgBox(nil, "错误", "窗口创建失败: "+err.Error(), walk.MsgBoxIconError)
 		os.Exit(1)
 	}
+	g.cfgReady = true // 控件全部就绪后才允许把连接码等改动写回配置
 
-	// 自测/直达：ETF_GUI_TAB=1 磁盘共享页 / 2 截屏贴图页
+	// 自测/直达：ETF_GUI_TAB=1 磁盘共享 / 2 剪贴板同步 / 3 截屏贴图 / 4 设置
 	// 延迟到消息循环启动后再切换（创建后立即设置偶发被 walk 重置）
-	if t := os.Getenv("ETF_GUI_TAB"); (t == "1" || t == "2") && g.tabs != nil {
-		idx := 1
-		if t == "2" {
+	if t := os.Getenv("ETF_GUI_TAB"); t != "" && g.tabs != nil {
+		idx := -1
+		switch t {
+		case "1":
+			idx = 1
+		case "2":
 			idx = 2
+		case "3":
+			idx = 3
+		case "4":
+			idx = 4
 		}
-		go func() {
-			defer core.RecoverPanic("switchTab")
-			time.Sleep(300 * time.Millisecond)
-			g.uiSync(func() { g.tabs.SetCurrentIndex(idx) })
-		}()
+		if idx >= 0 {
+			go func() {
+				defer core.RecoverPanic("switchTab")
+				time.Sleep(300 * time.Millisecond)
+				g.uiSync(func() { g.tabs.SetCurrentIndex(idx) })
+			}()
+		}
 	}
 
 	// 整个窗口作为拖放区域
@@ -434,7 +482,7 @@ func main() {
 		g.mountCB.SetText(cfg.MountTarget)
 	}
 
-	// 启动自动连接：接收码已配置时，打开窗口即自动组网并搜索设备
+	// 启动自动连接：连接码已配置时，打开窗口即自动组网并搜索设备
 	if cfg.Name != "" {
 		go func() {
 			defer core.RecoverPanic("startupAutoConnect")
@@ -489,11 +537,11 @@ func main() {
 
 // validate: 读取并校验配置，保存供下次使用
 func (g *etfGUI) validate() (name, secret, target string, ok bool) {
-	name = g.nameLE.Text()
+	name = g.codeText()
 	secret = core.DefaultSecret // 界面不再暴露秘钥，固定内置值
 	target = g.peerCB.Text()
 	if name == "" {
-		g.uiSync(func() { g.statusLB.SetText("请先填写文件接收码") })
+		g.uiSync(func() { g.statusLB.SetText("请先填写连接码") })
 		return
 	}
 	if target == "" {
@@ -505,15 +553,29 @@ func (g *etfGUI) validate() (name, secret, target string, ok bool) {
 	return name, secret, target, true
 }
 
-// ensureNet: 确保已组网（只组一次），并顺带开启接收监听
+// ensureNet: 确保已组网，并顺带开启接收监听。
+// 连接码没变时只组一次；码变了必须重新组网，否则会继续待在旧网络里。
 func (g *etfGUI) ensureNet(name, secret string) error {
 	// 用 localVIP 判是否已连接（而非 receiver）：接收端口被占时 receiver 可能为 nil，
 	// 若据此判未连接会反复重跑组网、刷屏「已连接/端口占用」日志
 	g.mu.Lock()
 	already := g.localVIP != ""
+	prev := g.netName
 	g.mu.Unlock()
-	if already {
+	if already && prev == name {
 		return nil
+	}
+	if already {
+		g.logf("[网络] 连接码已变更（%s → %s），重新组网…", prev, name)
+		// 共享与剪贴板同步都绑在旧网络的虚拟 IP 上，必须先停掉
+		g.stopShare()
+		g.shareOn = false
+		g.uiSync(func() { g.shareBtn.SetText("开始共享（把本机目录发布给远端）") })
+		g.stopClipSync()
+		g.stopPolling()
+		g.mu.Lock()
+		g.peers = nil
+		g.mu.Unlock()
 	}
 	vip, err := core.EnsureNetwork(name, secret, nil, 3, "", func(s string) { g.logf("%s", s) })
 	if err != nil {
@@ -521,6 +583,7 @@ func (g *etfGUI) ensureNet(name, secret string) error {
 	}
 	g.mu.Lock()
 	g.localVIP = vip
+	g.netName = name
 	g.mu.Unlock()
 
 	rl, err := core.StartReceiver(defaultPort, g.recvDir(), func(msg string) {
@@ -561,9 +624,17 @@ func (g *etfGUI) syncConnectBtn() {
 	})
 }
 
-// onConnectToggle: 未连接则连接，已连接则断开
+// onConnectToggle: 未连接则连接；已连接但连接码改过则按新码重连；否则断开
 func (g *etfGUI) onConnectToggle() {
 	if g.isConnected() {
+		g.mu.Lock()
+		cur := g.netName
+		g.mu.Unlock()
+		if code := g.codeText(); code != "" && code != cur {
+			g.logf("[网络] 连接码已改为 %s，按新码重新连接…", code)
+			g.onConnectOnly()
+			return
+		}
 		g.onDisconnect()
 		return
 	}
@@ -592,6 +663,7 @@ func (g *etfGUI) onDisconnect() {
 		rl := g.receiver
 		g.receiver = nil
 		g.localVIP = ""
+		g.netName = ""
 		g.peers = nil
 		g.mu.Unlock()
 
@@ -673,7 +745,7 @@ func (g *etfGUI) refreshPeers() {
 			clearCombo(g.mountCB)
 		})
 		g.setStatus("未发现设备：确认对方已连接网络（点「连接」）")
-		g.logf("[发现] 未发现设备。对方需连接同一接收码的网络")
+		g.logf("[发现] 未发现设备。对方需连接同一连接码的网络")
 	} else if len(peers) == 1 {
 		// 只有一台设备：直接选中，不用手动挑
 		sel := items[0]
@@ -970,11 +1042,11 @@ func max64(a, b int64) int64 {
 	return b
 }
 
-// validateSoft: 只校验接收码（不校验目标节点）
+// validateSoft: 只校验连接码（不校验目标节点）
 func (g *etfGUI) validateSoft() (name, secret string, ok bool) {
-	name = g.nameLE.Text()
+	name = g.codeText()
 	if name == "" {
-		g.uiSync(func() { g.statusLB.SetText("请先填写文件接收码") })
+		g.uiSync(func() { g.statusLB.SetText("请先填写连接码") })
 		return "", "", false
 	}
 	return name, core.DefaultSecret, true
@@ -1127,9 +1199,8 @@ func (g *etfGUI) syncMountBtns() {
 // currentCfg: 汇总界面上所有配置项，避免各处只写局部字段而覆盖丢失其他项
 func (g *etfGUI) currentCfg() guiConfig {
 	c := guiConfig{Secret: core.DefaultSecret}
-	if g.nameLE != nil {
-		c.Name = g.nameLE.Text()
-	}
+	// 连接码读快照：currentCfg 会在后台 goroutine 里被调用，不能跨线程读控件
+	c.Name = g.codeText()
 	if g.saveLE != nil {
 		c.SaveDir = g.recvDir()
 	}
@@ -1167,6 +1238,7 @@ func (g *etfGUI) currentCfg() guiConfig {
 		c.HotPin = g.sm.hotkeys[hkPin]
 		c.HotPinsHide = g.sm.hotkeys[hkPinsHide]
 		c.HotDisabled = g.sm.hotDisabled
+		c.ShotSave = g.sm.saveEnabled()
 	}
 	return c
 }

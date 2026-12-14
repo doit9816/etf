@@ -184,6 +184,72 @@ var (
 	coreProc        *exec.Cmd // 备用核心子进程句柄，供 StopNetwork 断开
 )
 
+// currentNetName: 本进程最近一次组网用的连接码（进程内实例 / 备用子进程 / launchd 托管）。
+// 改码后靠它判断"正在跑的核心是不是旧码"，决定是复用还是停掉重连。
+var currentNetName string
+
+var netNameArgRe = regexp.MustCompile(`--network-name[= ]+("[^"]*"|'[^']*'|\S+)`)
+
+// parseNetworkNameArg: 从核心命令行里解析 --network-name 的值
+func parseNetworkNameArg(s string) string {
+	m := netNameArgRe.FindStringSubmatch(s)
+	if m == nil {
+		return ""
+	}
+	return strings.Trim(m[1], `"'`)
+}
+
+// scanCoreNetworkName: 扫描系统进程，找正在运行的组网核心用的连接码。
+// 探测不到返回空串（调用方按"未知"处理，不误判为码变更）。
+func scanCoreNetworkName() string {
+	var out string
+	var err error
+	if runtime.GOOS == "windows" {
+		out, err = runCmd("wmic", "process", "where",
+			"name='etfnet-core.exe' or name='easytier-core.exe'", "get", "commandline")
+		if err != nil || strings.TrimSpace(out) == "" {
+			// 新版 Windows 已移除 wmic，退回 PowerShell
+			out, err = runCmd("powershell", "-NoProfile", "-Command",
+				"Get-CimInstance Win32_Process -Filter \"Name='etfnet-core.exe' or Name='easytier-core.exe'\" | Select-Object -ExpandProperty CommandLine")
+		}
+	} else {
+		out, err = runCmd("ps", "-Ao", "args")
+	}
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(out, "\n") {
+		if !strings.Contains(line, "etfnet-core") && !strings.Contains(line, "easytier-core") {
+			continue
+		}
+		if v := parseNetworkNameArg(line); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// probeRunningNetworkName: 当前正在跑的组网核心用的连接码；探测不到返回空串
+func probeRunningNetworkName() string {
+	if currentNetName != "" {
+		return currentNetName
+	}
+	return scanCoreNetworkName()
+}
+
+// killExternalCore: 结束外部启动的组网核心进程。
+// 改连接码后必须停掉旧核心，否则会继续待在旧网络里——表现为
+// 「界面码已改、实际还是旧码 / 看不到对方设备」。
+func killExternalCore() {
+	if runtime.GOOS == "windows" {
+		_, _ = runCmd("taskkill", "/F", "/IM", "etfnet-core.exe")
+		_, _ = runCmd("taskkill", "/F", "/IM", "easytier-core.exe")
+		return
+	}
+	_, _ = runCmd("pkill", "-f", "etfnet-core")
+	_, _ = runCmd("pkill", "-f", "easytier-core")
+}
+
 // 日志通过 logf 回调输出（可为 nil，等效打印到 stdout）。
 func EnsureNetwork(name, secret string, customNodes []string, top int, staticVIP string, logf func(string)) (string, error) {
 	netEnsureMu.Lock()
@@ -198,10 +264,26 @@ func EnsureNetwork(name, secret string, customNodes []string, top int, staticVIP
 		}
 	}
 
-	if easytierRunning() {
-		vip := getVirtualIP()
-		say("[网络] 检测到连接服务已在运行，本机地址: %s", orDash(vip))
-		return vip, nil
+	// 已有核心在跑：连接码一致就直接复用；码变了必须停掉旧核心重新组网，
+	// 否则会继续待在旧网络里——表现为「界面码已改、实际还是旧码」。
+	if easytierRunning() || ffiInstanceAlive() {
+		cur := probeRunningNetworkName()
+		if cur == "" || cur == name {
+			vip := getVirtualIP()
+			say("[网络] 检测到连接服务已在运行，本机地址: %s", orDash(vip))
+			currentNetName = name
+			return vip, nil
+		}
+		say("[网络] 连接码已变更（%s → %s），正在断开旧网络并重新组网…", cur, name)
+		stopNetworkLocked(say)
+		killExternalCore()
+		// 等旧核心真正退出，避免新实例与旧实例抢端口/虚拟网卡
+		for i := 0; i < 20; i++ {
+			if !easytierRunning() && !ffiInstanceAlive() {
+				break
+			}
+			time.Sleep(500 * time.Millisecond)
+		}
 	}
 
 	// 合并候选节点（自定义优先、去重）
@@ -260,6 +342,7 @@ func EnsureNetwork(name, secret string, customNodes []string, top int, staticVIP
 		if err != nil {
 			return "", err
 		}
+		currentNetName = name
 		say("[网络] 连接成功，本机地址: %s", vip)
 		return vip, nil
 	}
@@ -268,6 +351,7 @@ func EnsureNetwork(name, secret string, customNodes []string, top int, staticVIP
 	if err := loadFfi(); err == nil {
 		vip, err := startViaDLL(name, secret, picked, staticVIP)
 		if err == nil {
+			currentNetName = name
 			say("[网络] 连接成功，本机地址: %s", vip)
 			return vip, nil
 		}
@@ -299,6 +383,7 @@ func EnsureNetwork(name, secret string, customNodes []string, top int, staticVIP
 	say("[网络] 等待网络就绪...")
 	for i := 0; i < 30; i++ {
 		if vip := getVirtualIP(); vip != "" {
+			currentNetName = name
 			say("[网络] 连接成功，本机地址: %s", vip)
 			return vip, nil
 		}
@@ -310,6 +395,8 @@ func EnsureNetwork(name, secret string, customNodes []string, top int, staticVIP
 // StopNetwork: 断开网络连接，停止进程内组网实例与备用核心子进程。
 // 供界面「连接」按钮在已连接时切到「停止」后调用；可重复调用，内部幂等。
 func StopNetwork(logf func(string)) {
+	netEnsureMu.Lock()
+	defer netEnsureMu.Unlock()
 	say := func(format string, a ...any) {
 		msg := fmt.Sprintf(format, a...)
 		if logf != nil {
@@ -318,7 +405,12 @@ func StopNetwork(logf func(string)) {
 			fmt.Println(msg)
 		}
 	}
+	stopNetworkLocked(say)
+}
 
+// stopNetworkLocked: 实际停止逻辑。调用方必须已持有 netEnsureMu
+// （EnsureNetwork 改码重连时会在锁内直接调用，避免重复加锁死锁）。
+func stopNetworkLocked(say func(string, ...any)) {
 	// 1) 进程内 DLL/DYLIB 实例
 	StopDLLInstance()
 
@@ -341,8 +433,9 @@ func StopNetwork(logf func(string)) {
 		}
 	}
 
-	// 4) 清空实例名，避免下次连接误删旧实例
+	// 4) 清空实例名与连接码，避免下次连接误删旧实例 / 误判码一致
 	currentInstName = ""
+	currentNetName = ""
 	say("[网络] 已断开连接")
 }
 

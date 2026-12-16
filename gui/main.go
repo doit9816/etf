@@ -137,6 +137,7 @@ type etfGUI struct {
 	trayHintShown bool
 
 	mu        sync.Mutex
+	netMu     sync.Mutex // 串行化 ensureNet（组网+启接收），避免多入口并发重复组网/重复监听
 	busy      bool
 	scanning  bool
 	peers     []core.PeerInfo
@@ -248,6 +249,8 @@ func main() {
 	g.code = cfg.Name // 连接码快照初值；输入框变化时由 onCodeChanged 同步
 	// 文件日志：按天滚动，保留 7 天
 	openLogFile()
+	// 崩溃留痕：把运行时致命错误（recover 抓不到的那类）导向 etf-crash.log
+	redirectStderr()
 	// 主线程（walk UI 消息循环）panic 兜底：UI 回调的 panic 不属于任何
 	// goroutine 的 recover 范围，会一路传播到 main 并带崩进程。windowsgui 下
 	// 堆栈无处输出，这里捕获后写文件日志，避免"应用无故退出"查不到原因。
@@ -556,6 +559,11 @@ func (g *etfGUI) validate() (name, secret, target string, ok bool) {
 // ensureNet: 确保已组网，并顺带开启接收监听。
 // 连接码没变时只组一次；码变了必须重新组网，否则会继续待在旧网络里。
 func (g *etfGUI) ensureNet(name, secret string) error {
+	// 整个「检查是否已连 → 组网 → 启接收监听」必须串行：自动连接、共享恢复、
+	// 剪贴板恢复、发送前校验都会调到这里，并发进来会各自跑一遍组网并抢 9321 端口。
+	g.netMu.Lock()
+	defer g.netMu.Unlock()
+
 	// 用 localVIP 判是否已连接（而非 receiver）：接收端口被占时 receiver 可能为 nil，
 	// 若据此判未连接会反复重跑组网、刷屏「已连接/端口占用」日志
 	g.mu.Lock()
@@ -1233,10 +1241,10 @@ func (g *etfGUI) currentCfg() guiConfig {
 		}
 	}
 	if g.sm != nil {
-		c.HotShot = g.sm.hotkeys[hkShot]
-		c.HotShotCopy = g.sm.hotkeys[hkShotCopy]
-		c.HotPin = g.sm.hotkeys[hkPin]
-		c.HotPinsHide = g.sm.hotkeys[hkPinsHide]
+		c.HotShot = g.sm.hotkeyOf(hkShot)
+		c.HotShotCopy = g.sm.hotkeyOf(hkShotCopy)
+		c.HotPin = g.sm.hotkeyOf(hkPin)
+		c.HotPinsHide = g.sm.hotkeyOf(hkPinsHide)
 		c.HotDisabled = g.sm.hotDisabled
 		c.ShotSave = g.sm.saveEnabled()
 	}

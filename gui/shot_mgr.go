@@ -73,6 +73,12 @@ type shotMgr struct {
 	hotkeys     map[int]string // id -> "F4" / "Ctrl+F1"
 	hotDisabled bool
 
+	// mapMu: 保护 hotkeys / pins / pinReqs。
+	// 这三张 map 同时被 UI 线程（读配置、设置页）与热键线程（重注册、贴图）访问，
+	// Go 的 map 并发读写是运行时致命错误——recover 抓不到、windowsgui 下无任何输出，
+	// 表现就是程序"无故退出"。统一加锁。
+	mapMu sync.Mutex
+
 	// 最近一次截图（贴图兜底用）
 	mu       sync.Mutex
 	lastBGRA []byte
@@ -107,6 +113,67 @@ func (m *shotMgr) setSaveFiles(v bool) {
 	m.mu.Lock()
 	m.saveFiles = v
 	m.mu.Unlock()
+}
+
+// ---- map 访问一律走这些带锁的辅助方法（见 mapMu 注释） ----
+
+func (m *shotMgr) hotkeyOf(id int) string {
+	m.mapMu.Lock()
+	defer m.mapMu.Unlock()
+	return m.hotkeys[id]
+}
+
+func (m *shotMgr) hotkeysAll() map[int]string {
+	m.mapMu.Lock()
+	defer m.mapMu.Unlock()
+	out := make(map[int]string, len(m.hotkeys))
+	for k, v := range m.hotkeys {
+		out[k] = v
+	}
+	return out
+}
+
+func (m *shotMgr) setHotkeyVal(id int, v string) {
+	m.mapMu.Lock()
+	m.hotkeys[id] = v
+	m.mapMu.Unlock()
+}
+
+func (m *shotMgr) pinOf(hwnd win.HWND) *pinWindow {
+	m.mapMu.Lock()
+	defer m.mapMu.Unlock()
+	return m.pins[hwnd]
+}
+
+func (m *shotMgr) pinAdd(hwnd win.HWND, p *pinWindow) {
+	m.mapMu.Lock()
+	m.pins[hwnd] = p
+	m.mapMu.Unlock()
+}
+
+// pinDel: 删除贴图记录，返回剩余数量
+func (m *shotMgr) pinDel(hwnd win.HWND) int {
+	m.mapMu.Lock()
+	delete(m.pins, hwnd)
+	n := len(m.pins)
+	m.mapMu.Unlock()
+	return n
+}
+
+func (m *shotMgr) pinList() []*pinWindow {
+	m.mapMu.Lock()
+	defer m.mapMu.Unlock()
+	out := make([]*pinWindow, 0, len(m.pins))
+	for _, p := range m.pins {
+		out = append(out, p)
+	}
+	return out
+}
+
+func (m *shotMgr) pinCount() int {
+	m.mapMu.Lock()
+	defer m.mapMu.Unlock()
+	return len(m.pins)
 }
 
 // shotRecover: 截屏模块兜底——任何窗口过程/动作里的 panic 都降级为日志，
@@ -262,7 +329,7 @@ func mouseHookProc(nCode int32, wp, lp uintptr) (ret uintptr) {
 				var cls [64]uint16
 				n, _ := win.GetClassName(hwnd, &cls[0], 64)
 				if syscall.UTF16ToString(cls[:n]) == "etf-pin" {
-					if pin := m.pins[hwnd]; pin != nil {
+					if pin := m.pinOf(hwnd); pin != nil {
 						delta := int32(int16(uint16(ms.MouseData >> 16)))
 						if delta > 0 {
 							pin.scale *= 1.1
@@ -397,7 +464,7 @@ func shotWndProc(hwnd, msg, wp, lp uintptr) (ret uintptr) {
 	}
 	mid := uint32(msg)
 	// 贴图窗口消息
-	if p := m.pins[win.HWND(hwnd)]; p != nil {
+	if p := m.pinOf(win.HWND(hwnd)); p != nil {
 		if r, handled := p.wndProc(mid, wp, lp); handled {
 			return r
 		}
@@ -546,7 +613,8 @@ func (m *shotMgr) registerOne(id int, s string) error {
 
 // applyAll: 热键线程内重注册全部
 func (m *shotMgr) applyAll() error {
-	for hid := range m.hotkeys {
+	hks := m.hotkeysAll()
+	for hid := range hks {
 		hfUnregisterHotKey(m.hwnd, int32(hid))
 	}
 	if m.hotDisabled {
@@ -554,7 +622,7 @@ func (m *shotMgr) applyAll() error {
 		return nil
 	}
 	var errs []string
-	for hid, s := range m.hotkeys {
+	for hid, s := range hks {
 		if s == "" {
 			continue
 		}
@@ -572,7 +640,7 @@ func (m *shotMgr) applyAll() error {
 
 // applyOne: 热键线程内设置单个热键（失败回退旧值）
 func (m *shotMgr) applyOne(id int, val string) error {
-	old := m.hotkeys[id]
+	old := m.hotkeyOf(id)
 	hfUnregisterHotKey(m.hwnd, int32(id))
 	if err := m.registerOne(id, val); err != nil {
 		if old != "" && old != val {
@@ -582,27 +650,22 @@ func (m *shotMgr) applyOne(id int, val string) error {
 		}
 		return err
 	}
-	m.hotkeys[id] = val
+	m.setHotkeyVal(id, val)
 	return nil
 }
 
 /* ---------------- 动作 ---------------- */
 
 func (m *shotMgr) doShot(copyToClip bool) {
-	sel, ok := m.runOverlay()
+	sel, ok, _ := m.runOverlay()
 	if !ok || sel == nil {
 		m.g.logf("[截屏] 已取消")
 		return
 	}
 	saveFiles := m.saveEnabled()
-	// 标注编辑（底部工具栏）：取消则整张作废
-	marked, mw, mh, save, doCopy := m.runMarkEditor(sel, copyToClip, saveFiles)
-	if !save || marked == nil {
-		m.g.logf("[截屏] 已取消（标注）")
-		return
-	}
-	sel = &shotSel{bgra: marked, w: mw, h: mh}
-	copyToClip = doCopy
+	// 标注已就地画进抓屏位图，overlay 一结束即出图；
+	// 工具栏「复制」/ Enter / 双击都走复制，不再有独立的标注窗口
+	copyToClip = true
 
 	// 贴图兜底：无论落不落盘都记下最近一张
 	m.mu.Lock()
@@ -682,7 +745,8 @@ func (m *shotMgr) doPin() {
 }
 
 func (m *shotMgr) togglePins() {
-	if len(m.pins) == 0 {
+	pins := m.pinList()
+	if len(pins) == 0 {
 		m.g.logf("[贴图] 当前没有贴图")
 		return
 	}
@@ -691,8 +755,8 @@ func (m *shotMgr) togglePins() {
 	if !m.pinsHidden {
 		show = win.SW_SHOW
 	}
-	for hwnd := range m.pins {
-		win.ShowWindow(hwnd, show)
+	for _, p := range pins {
+		win.ShowWindow(p.hwnd, show)
 	}
 	if m.pinsHidden {
 		m.g.logf("[贴图] 已隐藏全部贴图")
@@ -703,14 +767,16 @@ func (m *shotMgr) togglePins() {
 
 func (m *shotMgr) cleanup() {
 	mouseHookRemove()
-	for hwnd := range m.pins {
-		win.DestroyWindow(hwnd)
+	for _, p := range m.pinList() {
+		win.DestroyWindow(p.hwnd)
 	}
+	m.mapMu.Lock()
 	m.pins = map[win.HWND]*pinWindow{}
+	m.mapMu.Unlock()
 	if m.ov != nil {
 		m.ov.cancel()
 	}
-	for hid := range m.hotkeys {
+	for hid := range m.hotkeysAll() {
 		hfUnregisterHotKey(m.hwnd, int32(hid))
 	}
 }

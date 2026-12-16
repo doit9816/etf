@@ -136,6 +136,8 @@ jobs:
           cp go.mod go.sum "$D/src/"
           cp packaging/src-build.sh "$D/src/build.sh"
           cp gui-fyne/*.go "$D/src/gui-fyne/"
+          # cgo 源码（.m/.h）必须一起带上，否则 src/build.sh 在 macOS 上编译会缺 ObjC 文件
+          cp gui-fyne/*.m gui-fyne/*.h "$D/src/gui-fyne/"
           cp core/*.go "$D/src/core/"
           ( cd "$D" && zip -qr "../../etf-darwin-${{ matrix.arch }}.zip" . )
           ls -lh "dist/etf-darwin-${{ matrix.arch }}.zip"

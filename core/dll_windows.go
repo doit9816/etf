@@ -171,3 +171,18 @@ func ffiInstanceAlive() bool {
 	}
 	return len(collectFfiInfos()) > 0
 }
+
+// ffiVirtualIP: 从进程内实例信息里取本机虚拟 IP。
+// 纯进程内（FFI）模式下安装目录没有 etfnet-cli.exe，getVirtualIP() 恒为空，
+// 必须走这里，否则上层会拿到空地址却以为已连接。
+func ffiVirtualIP() string {
+	if err := loadFfi(); err != nil {
+		return ""
+	}
+	for _, info := range collectFfiInfos() {
+		if v := extractVIP(info); v != "" {
+			return v
+		}
+	}
+	return ""
+}

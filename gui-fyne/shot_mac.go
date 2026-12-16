@@ -24,24 +24,44 @@ import (
 
 #include <stdlib.h>
 #include "pin_darwin.h"
+#include "shot_overlay_darwin.h"
 */
 import "C"
 
 /* ---------------- 截屏 ---------------- */
 
-// platformCaptureInteractive: 调系统选区截屏（Esc 取消返回空路径）
+// platformCaptureInteractive: 微信式截图 overlay —— 先抓全屏，再交给 Cocoa
+// 原生 overlay（框选 → 8 控制点调整 → 选区下方工具栏就地标注 → 一键复制）。
+// 返回的临时 PNG 已是最终成品（含标注），调用方不需要再弹标注窗口。
+// 用户按 Esc/右键/「取消」时返回空路径。
 func platformCaptureInteractive() (string, error) {
-	tmp := filepath.Join(os.TempDir(), fmt.Sprintf("etf-shot-%d.png", time.Now().UnixNano()))
-	cmd := exec.Command("screencapture", "-i", "-x", tmp)
-	if err := cmd.Run(); err != nil {
+	// 1) 抓全屏（overlay 出现前抓，否则会把自己截进去）
+	bg := filepath.Join(os.TempDir(), fmt.Sprintf("etf-shotbg-%d.png", time.Now().UnixNano()))
+	if err := exec.Command("screencapture", "-x", bg).Run(); err != nil {
+		os.Remove(bg)
 		return "", fmt.Errorf("screencapture 调用失败: %v", err)
 	}
-	st, err := os.Stat(tmp)
-	if err != nil || st.Size() == 0 {
-		os.Remove(tmp)
+	if st, err := os.Stat(bg); err != nil || st.Size() == 0 {
+		os.Remove(bg)
+		return "", fmt.Errorf("截屏文件为空（可能缺少「屏幕录制」权限）")
+	}
+	defer os.Remove(bg)
+
+	// 2) overlay
+	out := filepath.Join(os.TempDir(), fmt.Sprintf("etf-shot-%d.png", time.Now().UnixNano()))
+	bgC := C.CString(bg)
+	outC := C.CString(out)
+	defer C.free(unsafePointer(bgC))
+	defer C.free(unsafePointer(outC))
+	if C.etfShotOverlayRun(bgC, outC) != 1 {
+		os.Remove(out)
 		return "", nil // 用户取消
 	}
-	return tmp, nil
+	if st, err := os.Stat(out); err != nil || st.Size() == 0 {
+		os.Remove(out)
+		return "", nil
+	}
+	return out, nil
 }
 
 // platformCaptureFull: 整屏截屏（不弹选区，自测/兜底用）

@@ -23,7 +23,7 @@ func (g *etfGUI) buildSettingsTab(cfg guiConfig) TabPage {
 		id := id
 		hotChildren = append(hotChildren,
 			Label{Text: hkNames[id] + ":"},
-			Label{AssignTo: p, Text: g.sm.hotkeys[id]},
+			Label{AssignTo: p, Text: g.sm.hotkeyOf(id)},
 			PushButton{Text: "修改", OnClicked: func() { g.onEditHotkey(id) }},
 			PushButton{Text: "恢复默认", OnClicked: func() { g.onResetHotkey(id) }},
 		)

@@ -23,3 +23,6 @@ func peersFromRoutes(selfIP string) []PeerInfo { return nil }
 
 // ffiInstanceAlive: 非 DLL 平台恒为 false
 func ffiInstanceAlive() bool { return false }
+
+// ffiVirtualIP: 非 DLL 平台恒为空
+func ffiVirtualIP() string { return "" }

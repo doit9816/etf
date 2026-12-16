@@ -152,3 +152,16 @@ func ffiInstanceAlive() bool {
 	}
 	return len(collectFfiInfos()) > 0
 }
+
+// ffiVirtualIP: 从进程内实例信息里取本机虚拟 IP（纯 FFI 模式没有外部 cli 可查）
+func ffiVirtualIP() string {
+	if err := loadFfi(); err != nil {
+		return ""
+	}
+	for _, info := range collectFfiInfos() {
+		if v := extractVIP(info); v != "" {
+			return v
+		}
+	}
+	return ""
+}

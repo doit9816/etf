@@ -132,6 +132,7 @@ type fyneGUI struct {
 	shareOn       bool
 
 	mu        sync.Mutex
+	netMu     sync.Mutex // 串行化 ensureNet（组网+启接收），避免多入口并发重复组网/重复监听
 	busy      bool
 	scanning  bool
 	peers     []core.PeerInfo
@@ -458,6 +459,11 @@ func (g *fyneGUI) validateSoft() (name string, ok bool) {
 // ensureNet: 确保已组网，并顺带开启接收监听。
 // 连接码没变时只组一次；码变了必须重新组网，否则会继续待在旧网络里。
 func (g *fyneGUI) ensureNet(name string) error {
+	// 整个「检查是否已连 → 组网 → 启接收监听」必须串行：自动连接、共享恢复、
+	// 剪贴板恢复、发送前校验都会调到这里，并发进来会各自跑一遍组网并抢 9321 端口。
+	g.netMu.Lock()
+	defer g.netMu.Unlock()
+
 	// 用 localVIP 判是否已连接（而非 receiver）：接收端口被占时 receiver 可能为 nil，
 	// 若据此判未连接会反复重跑组网、刷屏「已连接/端口占用」日志
 	g.mu.Lock()

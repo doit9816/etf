@@ -330,7 +330,7 @@ func (s *shotMgr) safeTrigger(id int) {
 	s.trigger(id)
 }
 
-// captureMode: 选区截屏 → 标注编辑器 → 按 mode 落盘/复制/贴图
+// captureMode: 微信式截图 overlay（框选 → 调整 → 就地标注 → 一键复制）→ 按设置落盘/复制
 func (s *shotMgr) captureMode(mode shotMode) {
 	s.mu.Lock()
 	if s.busy {
@@ -363,7 +363,7 @@ func (s *shotMgr) captureMode(mode shotMode) {
 			s.g.logf("[截图] 截屏失败: %v", err)
 			return
 		}
-		if tmp == "" { // 用户按 Esc 取消
+		if tmp == "" { // 用户按 Esc / 右键 / 「取消」
 			s.g.setStatus("已取消截屏")
 			return
 		}
@@ -375,15 +375,9 @@ func (s *shotMgr) captureMode(mode shotMode) {
 			return
 		}
 
-		// 标注编辑器（阻塞到用户点保存/取消）
-		marked, ok, copyNow := s.g.runShotEditor(img, mode)
-		if !ok || marked == nil {
-			return
-		}
-		if copyNow && mode == modeAnnotate {
-			mode = modeCopy // 点了「保存并复制」
-		}
-		s.finish(marked, mode)
+		// overlay 里标注已经画进位图，点「复制」/Enter/双击即出图，
+		// 不再弹独立的标注编辑器窗口；统一按「复制」处理。
+		s.finish(img, modeCopy)
 	}()
 }
 

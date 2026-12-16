@@ -269,20 +269,52 @@ func EnsureNetwork(name, secret string, customNodes []string, top int, staticVIP
 	if easytierRunning() || ffiInstanceAlive() {
 		cur := probeRunningNetworkName()
 		if cur == "" || cur == name {
+			// 取地址要两条路都试：外部核心模式查 etfnet-cli node，
+			// 纯进程内（FFI）模式安装目录里没有 cli，只能从实例信息里取。
 			vip := getVirtualIP()
-			say("[网络] 检测到连接服务已在运行，本机地址: %s", orDash(vip))
-			currentNetName = name
-			return vip, nil
-		}
-		say("[网络] 连接码已变更（%s → %s），正在断开旧网络并重新组网…", cur, name)
-		stopNetworkLocked(say)
-		killExternalCore()
-		// 等旧核心真正退出，避免新实例与旧实例抢端口/虚拟网卡
-		for i := 0; i < 20; i++ {
-			if !easytierRunning() && !ffiInstanceAlive() {
-				break
+			if vip == "" {
+				vip = ffiVirtualIP()
 			}
-			time.Sleep(500 * time.Millisecond)
+			if vip != "" {
+				say("[网络] 检测到连接服务已在运行，本机地址: %s", vip)
+				currentNetName = name
+				return vip, nil
+			}
+			// 取不到地址绝不能当成功返回：上层会以为已连接却拿不到 VIP，
+			// 于是反复重跑组网，接收端口被自己重复监听（9321 占用刷屏）。
+			// 实例可能只是还没分配到 IP，先等一小会儿，仍拿不到就停掉重来。
+			say("[网络] 连接服务在运行但暂时取不到本机地址，等待中…")
+			for i := 0; i < 10; i++ {
+				time.Sleep(time.Second)
+				if vip = getVirtualIP(); vip == "" {
+					vip = ffiVirtualIP()
+				}
+				if vip != "" {
+					say("[网络] 本机地址: %s", vip)
+					currentNetName = name
+					return vip, nil
+				}
+			}
+			say("[网络] 仍取不到本机地址，正在重启组网服务…")
+			stopNetworkLocked(say)
+			killExternalCore()
+			for i := 0; i < 20; i++ {
+				if !easytierRunning() && !ffiInstanceAlive() {
+					break
+				}
+				time.Sleep(500 * time.Millisecond)
+			}
+		} else {
+			say("[网络] 连接码已变更（%s → %s），正在断开旧网络并重新组网…", cur, name)
+			stopNetworkLocked(say)
+			killExternalCore()
+			// 等旧核心真正退出，避免新实例与旧实例抢端口/虚拟网卡
+			for i := 0; i < 20; i++ {
+				if !easytierRunning() && !ffiInstanceAlive() {
+					break
+				}
+				time.Sleep(500 * time.Millisecond)
+			}
 		}
 	}
 

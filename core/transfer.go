@@ -134,7 +134,8 @@ func SendFiles(addr string, paths []string, cb func(SendProgress)) error {
 
 // ReceiveListener: 接收端监听器
 type ReceiveListener struct {
-	ln net.Listener
+	ln   net.Listener
+	port string
 }
 
 // PeerInfo: 发现的可发送对端节点
@@ -415,12 +416,22 @@ func probeDiscoverHandshakeTO(cand, port string, dialTO, respTO time.Duration) (
 	return PeerInfo{IP: cand, Host: rep.Host, Port: rep.Port}, true
 }
 
-// StartReceiver: 监听端口等待文件，收到后保存到 outDir，事件通过 onEvent 输出（可为 nil）
+// 活动监听：StartReceiver 幂等——同端口已有监听时直接复用。
+// 否则并发调用（自动连接、共享恢复、剪贴板恢复、发送前校验都会走 ensureNet）
+// 会各自去 listen 同一个端口，后到的全部失败并刷屏「端口被占用」。
+var (
+	activeReceiver     *ReceiveListener
+	activeReceiverPort string
+)
 
-// StartReceiver: 监听端口等待文件，收到后保存到 outDir（自动创建），事件通过 onEvent 输出（可为 nil）
+// StartReceiver: 监听端口等待文件，收到后保存到 outDir（自动创建），事件通过 onEvent 输出（可为 nil）。
+// 同端口已有监听时直接返回现有监听（幂等），不会重复 listen。
 func StartReceiver(port, outDir string, onEvent func(msg string)) (*ReceiveListener, error) {
 	receiverStartMu.Lock()
 	defer receiverStartMu.Unlock()
+	if activeReceiver != nil && activeReceiverPort == port {
+		return activeReceiver, nil
+	}
 	if err := os.MkdirAll(outDir, 0o755); err != nil {
 		return nil, err
 	}
@@ -445,7 +456,9 @@ func StartReceiver(port, outDir string, onEvent func(msg string)) (*ReceiveListe
 			return nil, lastErr
 		}
 	}
-	rl := &ReceiveListener{ln: ln}
+	rl := &ReceiveListener{ln: ln, port: port}
+	activeReceiver = rl
+	activeReceiverPort = port
 	say := func(format string, a ...any) {
 		if onEvent != nil {
 			onEvent(fmt.Sprintf(format, a...))
@@ -469,6 +482,12 @@ func (rl *ReceiveListener) Stop() {
 	if rl.ln != nil {
 		rl.ln.Close()
 	}
+	receiverStartMu.Lock()
+	if activeReceiver == rl {
+		activeReceiver = nil
+		activeReceiverPort = ""
+	}
+	receiverStartMu.Unlock()
 }
 
 // Addr: 监听地址

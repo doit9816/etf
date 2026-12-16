@@ -256,7 +256,7 @@ func (g *etfGUI) onEditHotkey(id int) {
 	}
 	c := g.currentCfg()
 	c.HotShot, c.HotShotCopy, c.HotPin, c.HotPinsHide =
-		g.sm.hotkeys[hkShot], g.sm.hotkeys[hkShotCopy], g.sm.hotkeys[hkPin], g.sm.hotkeys[hkPinsHide]
+		g.sm.hotkeyOf(hkShot), g.sm.hotkeyOf(hkShotCopy), g.sm.hotkeyOf(hkPin), g.sm.hotkeyOf(hkPinsHide)
 	saveCfg(c)
 	g.logf("[热键] %s 已设为 %s", hkNames[id], s)
 }
@@ -272,7 +272,7 @@ func (g *etfGUI) onResetHotkey(id int) {
 	}
 	c := g.currentCfg()
 	c.HotShot, c.HotShotCopy, c.HotPin, c.HotPinsHide =
-		g.sm.hotkeys[hkShot], g.sm.hotkeys[hkShotCopy], g.sm.hotkeys[hkPin], g.sm.hotkeys[hkPinsHide]
+		g.sm.hotkeyOf(hkShot), g.sm.hotkeyOf(hkShotCopy), g.sm.hotkeyOf(hkPin), g.sm.hotkeyOf(hkPinsHide)
 	saveCfg(c)
 	g.logf("[热键] %s 已恢复默认 %s", hkNames[id], def)
 }

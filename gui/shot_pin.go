@@ -57,7 +57,7 @@ func (m *shotMgr) createPin(bgra []byte, w, h int) {
 	}
 	m.g.logf("[贴图] pin hwnd=%#x class=etf-pin", hwnd)
 	p := &pinWindow{hwnd: hwnd, m: m, bgra: bgra, w: w, h: h, scale: 1, x: x, y: y}
-	m.pins[hwnd] = p
+	m.pinAdd(hwnd, p)
 	m.pinsHidden = false
 	mouseHookEnsure() // 滚轮缩放需要低级鼠标钩子，有贴图才装
 	p.redraw(true)
@@ -120,7 +120,7 @@ func pinWndProcEntry(hwnd, msg, wp, lp uintptr) uintptr {
 	if m == nil {
 		return win.DefWindowProc(win.HWND(hwnd), uint32(msg), wp, lp)
 	}
-	p := m.pins[win.HWND(hwnd)]
+	p := m.pinOf(win.HWND(hwnd))
 	if p == nil {
 		return win.DefWindowProc(win.HWND(hwnd), uint32(msg), wp, lp)
 	}
@@ -186,8 +186,7 @@ func (p *pinWindow) wndProc(mid uint32, wp, lp uintptr) (uintptr, bool) {
 		}
 		return 0, true
 	case win.WM_DESTROY:
-		delete(p.m.pins, p.hwnd)
-		if len(p.m.pins) == 0 {
+		if p.m.pinDel(p.hwnd) == 0 {
 			mouseHookRemove() // 没有贴图了，卸掉钩子，避免拖累热键线程
 		}
 		return 0, true

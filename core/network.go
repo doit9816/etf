@@ -513,7 +513,11 @@ func spawnPrivilegedCore(name, secret string, picked []string, say func(string, 
 	helper := filepath.Join(os.TempDir(), "etf-core-helper.sh")
 	var b strings.Builder
 	b.WriteString("#!/bin/sh\n")
+	// 旧核心可能由系统域 launchd 托管（root 常驻），普通权限停不掉。
+	// remove 只能清当前域，bootout system/ 兜底清系统域，两条都试。
 	b.WriteString("launchctl remove com.doit9816.etf.core 2>/dev/null || true\n")
+	b.WriteString("launchctl bootout system/com.doit9816.etf.core 2>/dev/null || true\n")
+	b.WriteString("sleep 1\n")
 	args := []string{"launchctl", "submit", "-l", "com.doit9816.etf.core", "--",
 		shquote(coreBin), "-d",
 		"--network-name", shquote(name),
@@ -528,15 +532,30 @@ func spawnPrivilegedCore(name, secret string, picked []string, say func(string, 
 	}
 	defer os.Remove(helper)
 
+	// 旧核心还在跑（root 常驻，普通权限停不掉）时先说清楚，避免用户以为没生效
+	if cur := scanCoreNetworkName(); cur != "" && cur != name {
+		say("[网络] 检测到旧的组网核心（连接码 %s）由系统托管常驻，需在授权弹窗中输入管理员密码才能替换", cur)
+	}
 	say("[网络] 创建虚拟网卡需要管理员权限，请在弹窗中输入密码（仅此一次）…")
 	out, err := runCmd("osascript", "-e",
-		fmt.Sprintf("do shell script %s with administrator privileges", shquote(helper)))
+		fmt.Sprintf("do shell script %s with administrator privileges", asquote(helper)))
 	if err != nil {
+		// 原始输出必须落日志：此前失败原因只进状态栏，排查时完全看不到
+		say("[网络] 授权未通过，osascript 返回: %v；输出: %s", err, out)
+		if strings.Contains(out, "-128") || strings.Contains(out, "User canceled") {
+			return "", fmt.Errorf("已取消授权，无法创建虚拟网卡（弹窗中点了「取消」或未输入密码）")
+		}
 		return "", fmt.Errorf("未获授权，无法创建虚拟网卡: %s", tailLine(out))
 	}
 	say("[网络] 连接服务已交由系统托管启动，等待网络就绪…")
 	for i := 0; i < 45; i++ {
 		if vip := getVirtualIP(); vip != "" {
+			// 必须确认跑的是新码：旧核心没被替换掉时 etfnet-cli 照样能查到它的 VIP，
+			// 直接当成功会让界面显示新码、实际仍连在旧网络上。
+			if cur := scanCoreNetworkName(); cur != "" && cur != name {
+				say("[网络] 旧核心（连接码 %s）仍在运行，新核心未能接管", cur)
+				return "", fmt.Errorf("旧连接码（%s）的核心仍在运行，未能被替换；请在授权弹窗中输入管理员密码", cur)
+			}
 			return vip, nil
 		}
 		time.Sleep(2 * time.Second)
@@ -547,6 +566,17 @@ func spawnPrivilegedCore(name, secret string, picked []string, say func(string, 
 // shquote: POSIX 单引号转义，防网络名/秘钥/节点里的空格与特殊字符截断命令
 func shquote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// asquote: AppleScript 字符串字面量。
+// AppleScript 只认双引号字符串，单引号会被当成裸标识符，
+// 写成 do shell script '/path' 会直接 syntax error (-2741)，
+// 授权弹窗根本不会弹出来（此前 Mac「点击连接失败」的真正原因）。
+func asquote(s string) string {
+	r := strings.ReplaceAll(s, `\`, `\\`)
+	r = strings.ReplaceAll(r, `"`, `\"`)
+	r = strings.ReplaceAll(r, "\n", " ")
+	return `"` + r + `"`
 }
 
 // minInt: 取较小值

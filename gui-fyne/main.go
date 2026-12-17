@@ -417,6 +417,7 @@ func main() {
 			time.Sleep(800 * time.Millisecond) // 等 Fyne 主循环起来再投递 UI 调用
 			if err := g.ensureNet(cfg.Name); err != nil {
 				g.setStatus("自动连接失败: " + err.Error())
+				g.logf("[网络] 自动连接失败: %v", err)
 				return
 			}
 			// 上次开着共享：先自动恢复共享，再扫描设备。
@@ -967,6 +968,7 @@ func (g *fyneGUI) onConnectOnly() {
 		}()
 		if err := g.ensureNet(name); err != nil {
 			g.setStatus("连接失败: " + err.Error())
+			g.logf("[网络] 连接失败: %v", err)
 			return
 		}
 		g.refreshPeersAsync()
@@ -998,6 +1000,7 @@ func (g *fyneGUI) onRefresh() {
 			}()
 			if err := g.ensureNet(name); err != nil {
 				g.setStatus("连接失败: " + err.Error())
+				g.logf("[网络] 连接失败: %v", err)
 				return
 			}
 			g.refreshPeersAsync()
@@ -1161,6 +1164,7 @@ func (g *fyneGUI) onShareToggle() {
 		}()
 		if err := g.ensureNet(name); err != nil {
 			g.setStatus("连接失败: " + err.Error())
+			g.logf("[网络] 连接失败: %v", err)
 			return
 		}
 		g.mu.Lock()
@@ -1214,6 +1218,7 @@ func (g *fyneGUI) onMount() {
 			g.setStatus("正在连接网络…")
 			if err := g.ensureNet(name); err != nil {
 				g.setStatus("连接失败: " + err.Error())
+				g.logf("[网络] 连接失败: %v", err)
 				return
 			}
 		}

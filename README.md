@@ -62,10 +62,6 @@ cd gui-fyne && go build -o etf-gui .
 
 ## 注意
 
-- 组网依赖 EasyTier 内核：Windows 用 `etfnet.dll`（已放在 `third_party/windows/`，入库保证 CI 能出完整包）；
-  macOS / Linux 的 `etfnet-core`、`etfnet-cli` 体积较大不入库，由 `packaging/fetch-core.sh`
-  在构建时从 [EasyTier 官方 release](https://github.com/EasyTier/EasyTier/releases) 下载并改名。
-  本地打包前若 `build/core264/` 为空，同样可先跑一次这个脚本。
 - 连接码只决定「房间」，秘钥内置默认值，两端一致即可互通。
 - 剪贴板同步当前支持 Windows / macOS（文字 + 图片），Linux 版暂未接入。
 - Windows 端 GUI 建议以管理员身份运行（创建虚拟网卡需要权限）。

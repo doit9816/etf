@@ -1379,6 +1379,9 @@ func (g *etfGUI) onMount() {
 		}
 		g.logf("[挂载] %s", res)
 		setDavNiceName(ip, g.sharePort(), g.logf)
+		// 显示名是挂载成功后才写进 MountPoints2 的，MountRemote 内部那次
+		// SHCNE_DRIVEADD 早于它，必须再通知一次 Explorer 才会换上「etf 快传」。
+		core.RefreshMountedDrive(g.mountDrive())
 		g.setStatus(res)
 		g.uiSync(func() { g.setMountBtns(true) })
 	}()
@@ -1400,7 +1403,7 @@ func setDavNiceName(ip, port string, logf func(string, ...any)) {
 	if exe, err := os.Executable(); err == nil {
 		k.SetStringValue("_IconFromReg", exe+",0")
 	}
-	logf("[挂载] 盘符显示名已设为「etf 快传」（若 Explorer 未立即刷新，重新打开此电脑即可）")
+	logf("[挂载] 盘符显示名已设为「etf 快传」")
 }
 
 // onUnmount: 卸载挂载的磁盘

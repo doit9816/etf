@@ -149,6 +149,12 @@ func MountRemote(hostPort, password, drive string, logf func(string, ...any)) (s
 	case "windows":
 		ensureWebClient(say)
 		drive = stringsMapDrive(drive)
+		// 先探端口：对方没点「开始共享」时 net use 只会甩一句「找不到网络名」，
+		// 用户完全不知道该做什么。提前探测能把「没开共享」和「凭据/权限问题」分开。
+		if perr := probeSharePort(host, port); perr != nil {
+			say("[挂载] 对方共享端口不可达: %v", perr)
+			return "", noShareHint(host, port, perr)
+		}
 		// 先清掉同盘符的旧映射，避免残留连接导致 ERROR_ACCESS_DENIED / 多个连接。
 		// 必须强制清理：普通 net use /delete 在盘符被资源管理器窗口/打开文件占用时
 		// 会失败（exit 5），残留映射会让随后的挂载也撞上 exit 5 拒绝访问。
@@ -157,24 +163,25 @@ func MountRemote(hostPort, password, drive string, logf func(string, ...any)) (s
 		}
 		_ = forceUnmountDrive(drive + ":")
 		out, err := runCmd("net", "use", drive+":", httpURL, "/user:etf", password, "/persistent:no")
+		out = decodeConsole(out)
 		// exit 5 且无输出：多为 WebDAV 重定向器尚未就绪或残留凭据，等一等再重试一次
 		if isExitCode(err, 5) && tailLine(out) == "" {
 			say("[挂载] 挂载被拒绝且无提示，等待 WebDAV 服务就绪后重试一次")
 			waitWebClientReady()
 			_ = forceUnmountDrive(drive + ":")
 			out, err = runCmd("net", "use", drive+":", httpURL, "/user:etf", password, "/persistent:no")
+			out = decodeConsole(out)
 		}
 		if err != nil {
-			detail := tailLine(out)
-			if detail == "" {
-				detail = out
+			// 原始输出必须落日志，便于排查；给用户的是分类后的友好提示
+			say("[挂载] net use 失败，原始输出: %s", out)
+			// error 5 且完全无输出：WebDAV HTTP Basic 未放开 / 凭据残留 / 服务未就绪
+			if isExitCode(err, 5) && tailLine(out) == "" {
+				return "", errors.New("拒绝访问：请以管理员身份运行本程序（需放开 WebDAV 的 HTTP 认证），并确认对方共享已开启")
 			}
-			// error 5 = 拒绝访问，常见于 WebDAV HTTP Basic 未放开 / 凭据残留 / 服务未就绪
-			if isExitCode(err, 5) && detail == "" {
-				detail = "拒绝访问：请确认已以管理员身份运行本程序（需放开 WebDAV 认证），并确认对方共享已开启"
-			}
-			return "", fmt.Errorf("%v: %s", err, detail)
+			return "", errors.New(explainNetUse(out, httpURL, drive))
 		}
+		notifyDriveAdded(drive) // 让「此电脑」立刻出现这个盘
 		return fmt.Sprintf("已挂载 %s ← %s", drive+":", httpURL), nil
 	case "darwin":
 		// 新版 macOS 不接受 webdav:// 协议头，须用 http://；
@@ -184,6 +191,11 @@ func MountRemote(hostPort, password, drive string, logf func(string, ...any)) (s
 			User:   url.UserPassword("etf", password),
 			Host:   net.JoinHostPort(host, port),
 			Path:   "/",
+		}
+		// 0. 先探端口：对方没开共享时 mount volume 只会报一句含糊的错误
+		if perr := probeSharePort(host, port); perr != nil {
+			say("[挂载] 对方共享端口不可达: %v", perr)
+			return "", noShareHint(host, port, perr)
 		}
 		// 1. 先清理 mount 表里残留的僵尸卷：它们对应的 /Volumes 目录已消失，
 		//    只比对 mount 输出会误判「已挂载」而跳过真实挂载，用户看不到任何盘。
@@ -199,12 +211,13 @@ func MountRemote(hostPort, password, drive string, logf func(string, ...any)) (s
 			out, e := runCmdTimeout(25*time.Second, "osascript", "-e",
 				fmt.Sprintf(`mount volume "%s"`, u.String()))
 			if e != nil {
-				return "", fmt.Errorf("%v: %s", e, tailLine(out))
+				say("[挂载] mount volume 失败，原始输出: %s", out)
+				return "", errors.New(explainDarwinMount(out, httpURL))
 			}
 			mp = waitWebdavMount(12 * time.Second)
 		}
 		if mp == "" {
-			return "", fmt.Errorf("挂载未生效：未发现可用的挂载卷（请确认对方共享已开启、端口可达，且网络密码正确）")
+			return "", fmt.Errorf("挂载未生效：系统没有出现可用的网络卷。请确认对方共享已开启、端口可达，且两端「网络秘钥」一致")
 		}
 		// 4. 校验卷是否真能读（TCC 权限、服务端异常都会让卷「在但不空」）
 		readable := true
@@ -244,17 +257,20 @@ func UnmountRemote(drive string, logf func(string, ...any)) (string, error) {
 		// 在盘符被资源管理器窗口/打开文件占用时会返回 exit 5（access denied）
 		// 且无任何输出，强制模式可关闭占用句柄；已断开时幂等成功。
 		if ferr := forceUnmountDrive(drive + ":"); ferr == nil {
+			notifyDriveRemoved(drive)
 			return drive + ": 已卸载", nil
 		}
 		// 兜底：仍走 net use /delete，但把真实错误文本带出来便于诊断
 		out, err := runCmd("net", "use", drive+":", "/delete", "/y")
+		out = decodeConsole(out)
 		if err != nil {
 			detail := tailLine(out)
 			if detail == "" {
 				detail = "盘符被占用或连接异常（可关闭正在访问该盘的资源管理器窗口后重试）"
 			}
-			return "", fmt.Errorf("%v: %s", err, detail)
+			return "", fmt.Errorf("卸载 %s: 失败：%s", drive, detail)
 		}
+		notifyDriveRemoved(drive)
 		return drive + ": 已卸载", nil
 	case "darwin":
 		mp, _ := findWebdavMount()
@@ -284,6 +300,7 @@ func IsMounted(drive string) bool {
 		if err != nil {
 			return false
 		}
+		out = decodeConsole(out) // GBK → UTF-8，否则「断开」永远匹配不到
 		for _, line := range strings.Split(out, "\n") {
 			f := strings.Fields(line)
 			// 已连接的行首列形如 "Z:"（本地盘符），"OK"/"已连接" 表示状态正常
@@ -308,10 +325,10 @@ func IsMounted(drive string) bool {
 // ensureWebClient: 确保 Windows 的 WebClient(WebDAV 重定向) 服务可用并解除默认限制
 func ensureWebClient(say func(string, ...any)) {
 	// 服务未启动则启动（GUI 以管理员运行时可用）
-	if out, err := runCmd("sc", "query", "WebClient"); err != nil || !contains(out, "RUNNING") {
+	if out, err := runCmd("sc", "query", "WebClient"); err != nil || !contains(decodeConsole(out), "RUNNING") {
 		runCmd("sc", "config", "WebClient", "start=", "demand")
-		if _, serr := runCmd("net", "start", "WebClient"); serr != nil {
-			say("[挂载] 启动 WebClient 服务失败（可能需要管理员权限）: %v", serr)
+		if o, serr := runCmd("net", "start", "WebClient"); serr != nil {
+			say("[挂载] 启动 WebClient 服务失败（可能需要管理员权限）: %s", tailLine(decodeConsole(o)))
 		} else {
 			waitWebClientReady()
 			say("[挂载] 已启动 WebClient 服务")

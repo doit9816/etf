@@ -715,7 +715,13 @@ func (m *shotMgr) savePNG(bgra []byte, w, h int) (string, error) {
 	return path, nil
 }
 
+// bgraToRGBA: 预乘 BGRA → image.RGBA。
+// 尺寸与数据长度必须严格一致——这里以前只按 w*h 循环，一旦 len(bgra) 不足
+// 就是越界读；截屏选区尺寸来自 overlay，贴图尺寸来自剪贴板，都不能默认可信。
 func bgraToRGBA(bgra []byte, w, h int) *image.RGBA {
+	if w <= 0 || h <= 0 || w > 1<<14 || h > 1<<14 || len(bgra) != w*h*4 {
+		return image.NewRGBA(image.Rect(0, 0, 1, 1))
+	}
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
 	for i := 0; i < w*h; i++ {
 		img.Pix[i*4+0] = bgra[i*4+2]

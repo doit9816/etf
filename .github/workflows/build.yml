@@ -13,9 +13,12 @@ on:
 permissions:
   contents: read
 
+# main 与 tag 统一排队、不互相取消：macOS runner 槽位稀缺，两次构建同时跑会让
+# darwin job 抢不到 runner 而被系统取消（排队 15 分钟即失败）。串行后同一时刻
+# 只有一个 macOS job 在排队。
 concurrency:
-  group: build-${{ github.ref }}
-  cancel-in-progress: true
+  group: build
+  cancel-in-progress: false
 
 env:
   GO_VERSION: "1.25.6"           # macOS 15.6 已验证；Go 1.23 的 arm64 linker-signed 产物会被系统终止
@@ -91,19 +94,14 @@ jobs:
           if-no-files-found: error
 
   # ---------------------------------------------------------------- macOS
+  # arm64 与 amd64 合进同一个 job 顺序构建：GitHub 的 macOS arm64 runner 容量长期
+  # 紧张，job 排队 15 分钟拿不到 runner 就会被系统取消（"The job was not acquired
+  # by Runner of type hosted even after multiple attempts"）。矩阵拆成两个 job 要
+  # 同时占两个槽位，任一抢不到整个发布就失败；合成一个只需抢一次。
   darwin:
-    name: darwin / ${{ matrix.arch }}
-    # 用 macos-latest（arm64 机），amd64 走 clang 交叉编译；不用固定 macos-14，
-    # 那个镜像会被 GitHub 退役，退役后 job 直接调度不到
+    name: darwin / arm64 + amd64
     runs-on: macos-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: arm64
-            easytier_arch: aarch64
-          - arch: amd64
-            easytier_arch: x86_64
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
@@ -116,47 +114,68 @@ jobs:
       - name: 编译（CLI + Fyne GUI）
         run: |
           set -euo pipefail
-          export GOOS=darwin GOARCH=${{ matrix.arch }} CGO_ENABLED=1
           VER="${GITHUB_REF_NAME#v}"
           case "$GITHUB_REF_NAME" in v*) ;; *) VER="0.0.0-dev" ;; esac
-          go build -trimpath -ldflags "-s -w" -o etf .
-          go build -trimpath -ldflags "-s -w -X etf/core.AppVersion=$VER" -o etf-gui ./gui-fyne
-          file etf etf-gui
+          for ARCH in arm64 amd64; do
+            echo "===== 编译 darwin/$ARCH ====="
+            export GOOS=darwin GOARCH=$ARCH CGO_ENABLED=1
+            go build -trimpath -ldflags "-s -w" -o "etf-$ARCH" .
+            go build -trimpath -ldflags "-s -w -X etf/core.AppVersion=$VER" -o "etf-gui-$ARCH" ./gui-fyne
+            file "etf-$ARCH" "etf-gui-$ARCH"
+          done
 
       - name: 取网络内核（EasyTier ${{ env.EASYTIER_VERSION }}）
-        run: sh packaging/fetch-core.sh macos ${{ matrix.easytier_arch }} "$EASYTIER_VERSION" .
+        run: |
+          set -euo pipefail
+          sh packaging/fetch-core.sh macos aarch64 "$EASYTIER_VERSION" core-arm64
+          sh packaging/fetch-core.sh macos x86_64  "$EASYTIER_VERSION" core-amd64
 
       - name: 组装包目录
         run: |
           set -euo pipefail
-          D="dist/pkg/etf-darwin-${{ matrix.arch }}"
-          mkdir -p "$D/src/core" "$D/src/gui-fyne"
-          cp 使用说明.txt "$D/README.txt"
-          mv etf etf-gui etfnet-core etfnet-cli "$D/"
-          cp go.mod go.sum "$D/src/"
-          cp packaging/src-build.sh "$D/src/build.sh"
-          cp gui-fyne/*.go "$D/src/gui-fyne/"
-          # cgo 源码（.m/.h）必须一起带上，否则 src/build.sh 在 macOS 上编译会缺 ObjC 文件
-          cp gui-fyne/*.m gui-fyne/*.h "$D/src/gui-fyne/"
-          cp core/*.go "$D/src/core/"
-          ( cd "$D" && zip -qr "../../etf-darwin-${{ matrix.arch }}.zip" . )
-          ls -lh "dist/etf-darwin-${{ matrix.arch }}.zip"
+          for ARCH in arm64 amd64; do
+            echo "===== 组装 darwin/$ARCH ====="
+            D="dist/pkg/etf-darwin-$ARCH"
+            mkdir -p "$D/src/core" "$D/src/gui-fyne"
+            cp 使用说明.txt "$D/README.txt"
+            cp "etf-$ARCH" "$D/etf"
+            cp "etf-gui-$ARCH" "$D/etf-gui"
+            cp "core-$ARCH/etfnet-core" "core-$ARCH/etfnet-cli" "$D/"
+            cp go.mod go.sum "$D/src/"
+            cp packaging/src-build.sh "$D/src/build.sh"
+            cp gui-fyne/*.go "$D/src/gui-fyne/"
+            # cgo 源码（.m/.h）必须一起带上，否则 src/build.sh 在 macOS 上编译会缺 ObjC 文件
+            cp gui-fyne/*.m gui-fyne/*.h "$D/src/gui-fyne/"
+            cp core/*.go "$D/src/core/"
+            ( cd "$D" && zip -qr "../../etf-darwin-$ARCH.zip" . )
+            ls -lh "dist/etf-darwin-$ARCH.zip"
+          done
 
       - name: 生成 macOS 双击安装包（.pkg）
         run: |
           set -euo pipefail
           VER="${GITHUB_REF_NAME#v}"
           case "$GITHUB_REF_NAME" in v*) ;; *) VER="1.0.0" ;; esac
-          sh packaging/make-pkg.sh \
-            "dist/pkg/etf-darwin-${{ matrix.arch }}" \
-            "dist/etf-darwin-${{ matrix.arch }}.pkg" "$VER"
+          for ARCH in arm64 amd64; do
+            sh packaging/make-pkg.sh \
+              "dist/pkg/etf-darwin-$ARCH" \
+              "dist/etf-darwin-$ARCH.pkg" "$VER"
+          done
 
       - uses: actions/upload-artifact@v4
         with:
-          name: darwin-${{ matrix.arch }}
+          name: darwin-arm64
           path: |
-            dist/etf-darwin-${{ matrix.arch }}.zip
-            dist/etf-darwin-${{ matrix.arch }}.pkg
+            dist/etf-darwin-arm64.zip
+            dist/etf-darwin-arm64.pkg
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: darwin-amd64
+          path: |
+            dist/etf-darwin-amd64.zip
+            dist/etf-darwin-amd64.pkg
           if-no-files-found: error
 
   # ---------------------------------------------------------------- Linux

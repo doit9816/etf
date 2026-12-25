@@ -91,24 +91,25 @@ func saveCfg(c guiConfig) {
 }
 
 type etfGUI struct {
-	mw           *walk.MainWindow
-	tabs         *walk.TabWidget
-	nameLE       *walk.LineEdit
-	connectBtn   *walk.PushButton
-	saveLE       *walk.LineEdit
-	peerCB       *walk.ComboBox
-	logTE        *walk.TextEdit
-	bar          *walk.ProgressBar
-	statusLB     *walk.Label
-	shareLE      *walk.LineEdit
-	sharePortLE  *walk.LineEdit
-	shareROCB    *walk.CheckBox
-	shareBtn     *walk.PushButton
-	mountCB      *walk.ComboBox
-	mountDriveLE *walk.LineEdit
-	mountBtn     *walk.PushButton
-	unmountBtn   *walk.PushButton
-	shareSrv     *core.ShareServer
+	mw            *walk.MainWindow
+	tabs          *walk.TabWidget
+	nameLE        *walk.LineEdit
+	connectBtn    *walk.PushButton
+	saveLE        *walk.LineEdit
+	peerCB        *walk.ComboBox
+	logTE         *walk.TextEdit
+	bar           *walk.ProgressBar
+	statusLB      *walk.Label
+	shareLE       *walk.LineEdit
+	sharePortLE   *walk.LineEdit
+	shareROCB     *walk.CheckBox
+	shareBtn      *walk.PushButton
+	mountCB       *walk.ComboBox
+	mountCapacity *walk.Label
+	mountDriveLE  *walk.LineEdit
+	mountBtn      *walk.PushButton
+	unmountBtn    *walk.PushButton
+	shareSrv      *core.ShareServer
 
 	// 剪贴板同步
 	clipSyncCB *walk.CheckBox
@@ -266,6 +267,8 @@ func main() {
 		writeLog(fmt.Sprintf("[致命] goroutine panic (%s): %v\n%s", where, v, stack))
 	})
 	writeLog("===== etf 快传启动 =====")
+	exe, _ := os.Executable()
+	writeLog(fmt.Sprintf("[启动] 版本=%s PID=%d 路径=%s", core.AppVersion, os.Getpid(), exe))
 	os.MkdirAll(dlDirOf(), 0o755)
 	if cfg.SaveDir != "" {
 		os.MkdirAll(cfg.SaveDir, 0o755)
@@ -395,6 +398,8 @@ func main() {
 												PushButton{Text: "刷新设备", OnClicked: g.onRefresh},
 											},
 										},
+										Label{Text: "远端容量:"},
+										Label{AssignTo: &g.mountCapacity, Text: "挂载后查询"},
 										Label{Text: "盘符:"},
 										Composite{
 											Layout: HBox{Margins: Margins{}, Spacing: 6},
@@ -1378,6 +1383,15 @@ func (g *etfGUI) onMount() {
 			return
 		}
 		g.logf("[挂载] %s", res)
+		cap, capErr := core.RemoteShareCapacity(addr, secret)
+		if capErr == nil {
+			label := fmt.Sprintf("可用 %s / 总计 %s", core.Human(int64(cap.Available)), core.Human(int64(cap.Total)))
+			g.uiSync(func() { g.mountCapacity.SetText(label) })
+			g.logf("[挂载] %s", label)
+		} else {
+			g.uiSync(func() { g.mountCapacity.SetText("容量未知") })
+			g.logf("[挂载] 容量查询失败: %v", capErr)
+		}
 		setDavNiceName(ip, g.sharePort(), g.logf)
 		// 显示名是挂载成功后才写进 MountPoints2 的，MountRemote 内部那次
 		// SHCNE_DRIVEADD 早于它，必须再通知一次 Explorer 才会换上「etf 快传」。
@@ -1418,6 +1432,6 @@ func (g *etfGUI) onUnmount() {
 		}
 		g.logf("[卸载] %s", res)
 		g.setStatus(res)
-		g.uiSync(func() { g.setMountBtns(false) })
+		g.uiSync(func() { g.setMountBtns(false); g.mountCapacity.SetText("挂载后查询") })
 	}()
 }

@@ -4,11 +4,13 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"image/color"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -1114,6 +1116,26 @@ func (g *fyneGUI) persistShareCfg() {
 
 // onBrowseShareDir: 选择要共享的目录
 func (g *fyneGUI) onBrowseShareDir() {
+	if runtime.GOOS == "darwin" {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			defer cancel()
+			out, err := exec.CommandContext(ctx, "osascript", "-e", `POSIX path of (choose folder with prompt "选择要共享给远端的文件夹")`).Output()
+			if err != nil {
+				return // 用户取消选择
+			}
+			dir := strings.TrimSuffix(strings.TrimSpace(string(out)), "/")
+			if dir == "" {
+				return
+			}
+			g.ui(func() {
+				g.shareLE.SetText(dir)
+				g.persistShareCfg()
+			})
+			g.logf("[共享] 已通过 macOS 系统文件夹选择器选择目录: %s", dir)
+		}()
+		return
+	}
 	dlg := dialog.NewFolderOpen(func(lu fyne.ListableURI, err error) {
 		if err != nil || lu == nil {
 			return
@@ -1176,6 +1198,17 @@ func (g *fyneGUI) onShareToggle() {
 		if err != nil {
 			g.logf("[共享] 失败: %v", err)
 			g.setStatus("共享失败: " + err.Error())
+			if runtime.GOOS == "darwin" && strings.Contains(err.Error(), "本程序没有读取该目录的系统权限") {
+				g.ui(func() {
+					dialog.ShowCustomConfirm("需要允许访问共享目录", "打开隐私设置", "稍后", widget.NewLabel("macOS 已阻止 etf 快传读取此目录。打开设置后，在「隐私与安全性 → 文件与文件夹」中允许访问桌面，然后重试共享。也可以把共享目录改到 /Users/Shared。"), func(openSettings bool) {
+						if openSettings {
+							if e := exec.Command("open", "x-apple.systempreferences:com.apple.preference.security?Privacy_Desktop").Start(); e != nil {
+								g.logf("[共享] 打开隐私设置失败: %v", e)
+							}
+						}
+					}, g.w)
+				})
+			}
 			return
 		}
 		g.mu.Lock()

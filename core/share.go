@@ -3,6 +3,7 @@
 package core
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -81,9 +82,25 @@ func StartShare(vip, port, dir, password string, readonly bool, logf func(string
 			http.Error(w, "401 unauthorized", http.StatusUnauthorized)
 			return
 		}
+		if r.URL.Path == "/.etf-capacity" && r.Method == http.MethodGet {
+			cap, err := GetDiskCapacity(abs)
+			if err != nil {
+				http.Error(w, "capacity unavailable", http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(w).Encode(cap)
+			return
+		}
 		if readonly && readonlyMethods[r.Method] {
 			http.Error(w, "403 read-only share", http.StatusForbidden)
 			return
+		}
+		if r.Method == http.MethodPut && r.ContentLength > 0 {
+			if cap, err := GetDiskCapacity(abs); err == nil && uint64(r.ContentLength) > cap.Available {
+				http.Error(w, "insufficient storage", http.StatusInsufficientStorage)
+				return
+			}
 		}
 		dav.ServeHTTP(w, r)
 	})
@@ -379,4 +396,28 @@ func waitWebClientReady() {
 	}
 	// 即便已 RUNNING，MRxDAV 初始化仍可能滞后，留额外缓冲
 	time.Sleep(1200 * time.Millisecond)
+}
+
+// RemoteShareCapacity reads capacity from the sharing host.
+func RemoteShareCapacity(hostPort, password string) (DiskCapacity, error) {
+	if password == "" {
+		password = DefaultSecret
+	}
+	req, err := http.NewRequest(http.MethodGet, "http://"+hostPort+"/.etf-capacity", nil)
+	if err != nil {
+		return DiskCapacity{}, err
+	}
+	req.SetBasicAuth("etf", password)
+	client := &http.Client{Timeout: 5 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return DiskCapacity{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return DiskCapacity{}, fmt.Errorf("容量查询失败: HTTP %d", resp.StatusCode)
+	}
+	var cap DiskCapacity
+	err = json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&cap)
+	return cap, err
 }

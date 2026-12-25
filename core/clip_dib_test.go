@@ -181,6 +181,200 @@ func TestParseDIBAcceptsValid(t *testing.T) {
 	})
 }
 
+// TestParseDIBPixelValues: 只判 ok 不够——偏移或通道顺序算错时解析"成功"但颜色是错的。
+// 逐像素断言通道顺序与数值。
+func TestParseDIBPixelValues(t *testing.T) {
+	// 32bpp BI_RGB，输入按 B,G,R,A 顺序摆放。
+	// 用 top-down（负高度）避免上下翻转干扰，单测通道顺序。
+	t.Run("32bpp BI_RGB 通道顺序", func(t *testing.T) {
+		raw := makeDIB(2, 2, 32, 0)
+		binary.LittleEndian.PutUint32(raw[8:], 0xFFFFFFFE) // -2，top-down
+		pix := raw[40:]
+		// 像素 0: B=0x11 G=0x22 R=0x33 A=0xFF
+		pix[0], pix[1], pix[2], pix[3] = 0x11, 0x22, 0x33, 0xFF
+		bgra, w, h, ok := parseDIB(raw)
+		if !ok {
+			t.Fatal("合法 DIB 被拒绝")
+		}
+		if w != 2 || h != 2 {
+			t.Fatalf("尺寸不符: %d×%d", w, h)
+		}
+		// 输出同样是 BGRA，A 恒为 255
+		want := []byte{0x11, 0x22, 0x33, 0xFF}
+		for i := 0; i < 4; i++ {
+			if bgra[i] != want[i] {
+				t.Fatalf("像素 0 第 %d 字节: 期望 %#x 实际 %#x（整体 % x）", i, want[i], bgra[i], bgra[:4])
+			}
+		}
+	})
+
+	// 24bpp：行按 4 字节对齐，且 bottom-up 需要翻转
+	t.Run("24bpp 行对齐与上下翻转", func(t *testing.T) {
+		// w=2 → stride = 8（2*3=6 补齐到 8）
+		raw := makeDIB(2, 2, 24, 0)
+		const stride = 8
+		pix := raw[40:]
+		// bottom-up：raw 的第 0 行是图像的最后一行
+		// 图像第 0 行（上）：B=0x01 G=0x02 R=0x03
+		binary.LittleEndian.PutUint32(pix[stride:], 0x00030201)
+		// 图像最后一行：B=0x11 G=0x12 R=0x13
+		binary.LittleEndian.PutUint32(pix[0:], 0x00131211)
+
+		bgra, w, h, ok := parseDIB(raw)
+		if !ok {
+			t.Fatal("合法 24bpp DIB 被拒绝")
+		}
+		if w != 2 || h != 2 {
+			t.Fatalf("尺寸不符: %d×%d", w, h)
+		}
+		// 翻转后图像第 0 行应来自 raw 第 1 行
+		want := []byte{0x01, 0x02, 0x03, 0xFF}
+		for i := 0; i < 4; i++ {
+			if bgra[i] != want[i] {
+				t.Fatalf("图像第 0 行第 %d 字节: 期望 %#x 实际 %#x（整体 % x）", i, want[i], bgra[i], bgra[:4])
+			}
+		}
+	})
+}
+
+// TestParseDIBBitfieldsOffset: BI_BITFIELDS 的掩码/像素偏移必须按头长度区分。
+//
+//   - BITMAPINFOHEADER（biSize == 40）：掩码紧跟头之后，像素从 biSize+12 开始。
+//   - BITMAPV4/V5（biSize > 40）：掩码在头内部偏移 40/44/48，像素从 biSize 开始。
+//
+// 以前统一按 raw[biSize:] 取像素，CF_DIB 场景会把 12 字节掩码当像素读，
+// 整张图错位 3 个像素且颜色发灰；这里用已知像素值把两种布局都钉死。
+func TestParseDIBBitfieldsOffset(t *testing.T) {
+	const (
+		w    = 4
+		h    = 2
+		bpp  = 32
+		rM   = 0x00FF0000
+		gM   = 0x0000FF00
+		bM   = 0x000000FF
+		pxSz = w * h * 4
+		// 负高度 = top-down。用常量直接写出，避免 uint32(-h) 在编译期溢出。
+		negH = uint32(0xFFFFFFFE) // -2
+	)
+
+	// 期望像素：第 0 个像素为 B=0x10 G=0x20 R=0x30
+	fillPixels := func(dst []byte) {
+		for i := 0; i < w*h; i++ {
+			o := i * 4
+			dst[o], dst[o+1], dst[o+2], dst[o+3] = byte(0x10+i), byte(0x20+i), byte(0x30+i), 0xFF
+		}
+	}
+
+	assertFirstPixel := func(t *testing.T, bgra []byte) {
+		t.Helper()
+		want := []byte{0x10, 0x20, 0x30, 0xFF}
+		for i := 0; i < 4; i++ {
+			if bgra[i] != want[i] {
+				t.Fatalf("第 0 像素第 %d 字节: 期望 %#x 实际 %#x（前 8 字节 % x）", i, want[i], bgra[i], bgra[:8])
+			}
+		}
+	}
+
+	t.Run("CF_DIB：掩码紧跟 40 字节头", func(t *testing.T) {
+		const hdr = 40
+		buf := make([]byte, hdr+12+pxSz)
+		binary.LittleEndian.PutUint32(buf[0:], hdr)
+		binary.LittleEndian.PutUint32(buf[4:], w)
+		binary.LittleEndian.PutUint32(buf[8:], negH) // top-down，避免翻转干扰
+		binary.LittleEndian.PutUint16(buf[12:], 1)
+		binary.LittleEndian.PutUint16(buf[14:], bpp)
+		binary.LittleEndian.PutUint32(buf[16:], 3) // BI_BITFIELDS
+		binary.LittleEndian.PutUint32(buf[hdr:], rM)
+		binary.LittleEndian.PutUint32(buf[hdr+4:], gM)
+		binary.LittleEndian.PutUint32(buf[hdr+8:], bM)
+		fillPixels(buf[hdr+12:])
+
+		bgra, bw, bh, ok := parseDIB(buf)
+		if !ok {
+			t.Fatal("CF_DIB BITFIELDS 被拒绝")
+		}
+		if bw != w || bh != h {
+			t.Fatalf("尺寸不符: %d×%d", bw, bh)
+		}
+		assertFirstPixel(t, bgra)
+	})
+
+	t.Run("CF_DIBV5：掩码在头内部，像素紧跟头", func(t *testing.T) {
+		const hdr = 124 // BITMAPV5HEADER
+		buf := make([]byte, hdr+pxSz)
+		binary.LittleEndian.PutUint32(buf[0:], hdr)
+		binary.LittleEndian.PutUint32(buf[4:], w)
+		binary.LittleEndian.PutUint32(buf[8:], negH) // top-down
+		binary.LittleEndian.PutUint16(buf[12:], 1)
+		binary.LittleEndian.PutUint16(buf[14:], bpp)
+		binary.LittleEndian.PutUint32(buf[16:], 3) // BI_BITFIELDS
+		// 掩码在头内偏移 40/44/48
+		binary.LittleEndian.PutUint32(buf[40:], rM)
+		binary.LittleEndian.PutUint32(buf[44:], gM)
+		binary.LittleEndian.PutUint32(buf[48:], bM)
+		fillPixels(buf[hdr:])
+
+		bgra, bw, bh, ok := parseDIB(buf)
+		if !ok {
+			t.Fatal("CF_DIBV5 BITFIELDS 被拒绝")
+		}
+		if bw != w || bh != h {
+			t.Fatalf("尺寸不符: %d×%d", bw, bh)
+		}
+		assertFirstPixel(t, bgra)
+	})
+
+	t.Run("V2 头（52）：掩码恰好占满头尾", func(t *testing.T) {
+		const hdr = 52 // BITMAPV2INFOHEADER：头内含掩码，无其他字段
+		buf := make([]byte, hdr+pxSz)
+		binary.LittleEndian.PutUint32(buf[0:], hdr)
+		binary.LittleEndian.PutUint32(buf[4:], w)
+		binary.LittleEndian.PutUint32(buf[8:], negH)
+		binary.LittleEndian.PutUint16(buf[12:], 1)
+		binary.LittleEndian.PutUint16(buf[14:], bpp)
+		binary.LittleEndian.PutUint32(buf[16:], 3)
+		binary.LittleEndian.PutUint32(buf[40:], rM)
+		binary.LittleEndian.PutUint32(buf[44:], gM)
+		binary.LittleEndian.PutUint32(buf[48:], bM)
+		fillPixels(buf[hdr:])
+
+		bgra, _, _, ok := parseDIB(buf)
+		if !ok {
+			t.Fatal("V2 头 BITFIELDS 被拒绝")
+		}
+		assertFirstPixel(t, bgra)
+	})
+
+	t.Run("V4/V5 头过短放不下掩码：拒绝", func(t *testing.T) {
+		// biSize = 44：既不是 40（掩码在外），又放不下头内 12 字节掩码
+		const hdr = 44
+		buf := make([]byte, hdr+pxSz)
+		binary.LittleEndian.PutUint32(buf[0:], hdr)
+		binary.LittleEndian.PutUint32(buf[4:], w)
+		binary.LittleEndian.PutUint32(buf[8:], negH)
+		binary.LittleEndian.PutUint16(buf[12:], 1)
+		binary.LittleEndian.PutUint16(buf[14:], bpp)
+		binary.LittleEndian.PutUint32(buf[16:], 3)
+		if _, _, _, ok := parseDIB(buf); ok {
+			t.Fatal("头长度无法容纳掩码的 BITFIELDS 被接受")
+		}
+	})
+
+	t.Run("CF_DIB 掩码区越界：拒绝", func(t *testing.T) {
+		// 头 40 字节 + 只有 8 字节掩码空间，掩码读不全
+		buf := make([]byte, 48)
+		binary.LittleEndian.PutUint32(buf[0:], 40)
+		binary.LittleEndian.PutUint32(buf[4:], w)
+		binary.LittleEndian.PutUint32(buf[8:], negH)
+		binary.LittleEndian.PutUint16(buf[12:], 1)
+		binary.LittleEndian.PutUint16(buf[14:], bpp)
+		binary.LittleEndian.PutUint32(buf[16:], 3)
+		if _, _, _, ok := parseDIB(buf); ok {
+			t.Fatal("掩码区越界的 BITFIELDS 被接受")
+		}
+	})
+}
+
 // TestMaskHelpersNoInfiniteLoop: 掩码辅助函数遇到极端值不能死循环。
 func TestMaskHelpersNoInfiniteLoop(t *testing.T) {
 	done := make(chan struct{})

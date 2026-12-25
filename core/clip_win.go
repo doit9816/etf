@@ -27,7 +27,7 @@ var (
 // 调用方已持有 ClipboardMu，此处仅处理进程外其他程序的占用。
 func openClipboardRetry() bool {
 	for i := 0; i < 20; i++ {
-		if win.OpenClipboard(0) {
+		if win.OpenClipboard(clipWorker.hwnd) {
 			return true
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -89,9 +89,12 @@ func clipLockedBytes(cf uint32) ([]byte, bool) {
 // ClipboardReadImageBGRA: 读本机剪贴板里的图片，返回预乘 BGRA 像素。
 // 供 GUI（截图/贴图）使用，与剪贴板同步共用同一份解析与同一把锁，
 // 避免两套 DIB 解析逻辑各自演进、校验不一致。
-func ClipboardReadImageBGRA() ([]byte, int, int, bool) {
-	ClipboardMu.Lock()
-	defer ClipboardMu.Unlock()
+func ClipboardReadImageBGRA() (pixels []byte, width, height int, ok bool) {
+	runClipboard(func() { pixels, width, height, ok = readImageLocked() })
+	return
+}
+
+func readImageLocked() ([]byte, int, int, bool) {
 	if !openClipboardRetry() {
 		return nil, 0, 0, false
 	}
@@ -121,10 +124,9 @@ func ClipboardReadImageBGRA() ([]byte, int, int, bool) {
 }
 
 // ClipboardRead: 读本机剪贴板，图片优先，其次文本。
-func ClipboardRead() ClipReadResult {
-	ClipboardMu.Lock()
-	defer ClipboardMu.Unlock()
-	return clipboardReadLocked()
+func ClipboardRead() (result ClipReadResult) {
+	runClipboard(func() { result = clipboardReadLocked() })
+	return
 }
 
 func clipboardReadLocked() ClipReadResult {
@@ -141,9 +143,11 @@ func clipboardReadLocked() ClipReadResult {
 
 // ClipboardWrite: 写本机剪贴板。
 func ClipboardWrite(kind string, data []byte) error {
-	ClipboardMu.Lock()
-	defer ClipboardMu.Unlock()
-	return clipboardWriteLocked(kind, data)
+	var err error
+	if !runClipboard(func() { err = clipboardWriteLocked(kind, data) }) {
+		return errClipboardOpen
+	}
+	return err
 }
 
 func clipboardWriteLocked(kind string, data []byte) error {
@@ -205,7 +209,10 @@ func writeClipText(s string) error {
 		return errClipboardOpen
 	}
 	defer win.CloseClipboard()
-	win.EmptyClipboard()
+	if !win.EmptyClipboard() {
+		win.GlobalFree(hg)
+		return errClipboardSet
+	}
 	if win.SetClipboardData(win.CF_UNICODETEXT, win.HANDLE(hg)) == 0 {
 		win.GlobalFree(hg)
 		return errClipboardSet
@@ -246,7 +253,15 @@ func writeClipPNG(pngBytes []byte) error {
 		return errClipboardOpen
 	}
 	defer win.CloseClipboard()
-	win.EmptyClipboard()
+	if !win.EmptyClipboard() {
+		if hPNG != 0 {
+			win.GlobalFree(hPNG)
+		}
+		if hDIB != 0 {
+			win.GlobalFree(hDIB)
+		}
+		return errClipboardSet
+	}
 
 	// 检查写入结果：只要有一个格式成功即视为成功（保留兼容性）。
 	// 不能像以前那样忽略返回值——否则全失败时空剪贴板还被记成"成功"。
@@ -381,14 +396,33 @@ func parseDIB(raw []byte) (bgra []byte, w, h int, ok bool) {
 	}
 
 	var rMask, gMask, bMask uint32
+	// 掩码与像素区的位置取决于头长度，不能一律当作"紧跟头之后是掩码"：
+	//   - BITMAPINFOHEADER（biSize == 40）：头里没有掩码字段，3 个 uint32 掩码
+	//     紧跟在头之后，像素从 biSize+12 开始（CF_DIB 的常见布局）。
+	//   - BITMAPV2/V4/V5（biSize > 40）：掩码就在头内部偏移 40/44/48 处，
+	//     像素紧跟头，从 biSize 开始（CF_DIBV5 的布局）。
+	// 以前统一用 raw[biSize:] 当像素区，BI_BITFIELDS 的 CF_DIB 会把掩码当像素读，
+	// 颜色错乱；统一用 raw[biSize+12:] 则会让 CF_DIBV5 丢掉前 12 字节像素。
+	pixOff := biSize
 	switch compress {
-	case 3: // BI_BITFIELDS：紧跟头之后有 3 个 uint32 掩码
-		if biSize+12 > len(raw) {
-			return nil, 0, 0, false
+	case 3: // BI_BITFIELDS
+		maskOff := biSize
+		if biSize == minDIBHeader {
+			maskOff = biSize
+			pixOff = biSize + 12
+			if pixOff > len(raw) {
+				return nil, 0, 0, false
+			}
+		} else {
+			// 掩码在头内部，必须保证头确实足够长（V2=52，V4=108，V5=124）
+			maskOff = minDIBHeader
+			if biSize < minDIBHeader+12 {
+				return nil, 0, 0, false
+			}
 		}
-		rMask = binary.LittleEndian.Uint32(raw[biSize:])
-		gMask = binary.LittleEndian.Uint32(raw[biSize+4:])
-		bMask = binary.LittleEndian.Uint32(raw[biSize+8:])
+		rMask = binary.LittleEndian.Uint32(raw[maskOff:])
+		gMask = binary.LittleEndian.Uint32(raw[maskOff+4:])
+		bMask = binary.LittleEndian.Uint32(raw[maskOff+8:])
 		// 掩码全 0 时 maskShift 会死循环，必须拒绝。
 		if rMask == 0 || gMask == 0 || bMask == 0 {
 			return nil, 0, 0, false
@@ -399,7 +433,7 @@ func parseDIB(raw []byte) (bgra []byte, w, h int, ok bool) {
 		return nil, 0, 0, false
 	}
 
-	return dibPixelsToBGRA(raw[biSize:], bw, height, bpp, rMask, gMask, bMask, topDown)
+	return dibPixelsToBGRA(raw[pixOff:], bw, height, bpp, rMask, gMask, bMask, topDown)
 }
 
 // clipDIBToImage: 读取剪贴板 DIB 并转成 image.Image。
@@ -453,11 +487,15 @@ func dibPixelsToBGRA(px []byte, w, h, bpp int, rMask, gMask, bMask uint32, topDo
 		if stride <= 0 || stride*h <= 0 || len(px) < stride*h {
 			return nil, 0, 0, false
 		}
+		// 24bpp DIB 每像素 3 字节，内存顺序就是 B,G,R（MSDN 规定）。
+		// 输出是 BGRA，所以必须原样搬：out[o]=B、out[o+1]=G、out[o+2]=R。
+		// 以前这里写成 px[i+2], px[i+1], px[i]，等于把 B 和 R 对调，
+		// 读 24bpp 剪贴板图片会红蓝互换（32bpp 分支走掩码，没这个问题）。
 		for y := 0; y < h; y++ {
 			for x := 0; x < w; x++ {
 				i := y*stride + x*3
 				o := (y*w + x) * 4
-				out[o], out[o+1], out[o+2], out[o+3] = px[i+2], px[i+1], px[i], 255
+				out[o], out[o+1], out[o+2], out[o+3] = px[i], px[i+1], px[i+2], 255
 			}
 		}
 	default:

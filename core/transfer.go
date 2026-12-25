@@ -80,6 +80,15 @@ func SendFiles(addr string, paths []string, cb func(SendProgress)) error {
 		return fmt.Errorf("没有可发送的文件")
 	}
 
+	var required uint64
+	for _, f := range files {
+		required += uint64(f.Size)
+	}
+	// Older receivers may not support capacity queries. Their normal transfer remains available.
+	if cap, err := QueryReceiveCapacity(addr); err == nil && required > cap.Available {
+		return fmt.Errorf("对方空间不足：需要 %s，可用 %s", Human(int64(required)), Human(int64(cap.Available)))
+	}
+
 	conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
 	if err != nil {
 		return fmt.Errorf("连接 %s 失败: %v（确认对方已连接网络且接收功能已开启、地址正确）", addr, err)
@@ -522,6 +531,23 @@ func handleConn(conn net.Conn, outDir string, say func(string, ...any)) {
 		return
 	}
 
+	if h.Op == "capacity" {
+		cap, err := GetDiskCapacity(outDir)
+		if err != nil {
+			return
+		}
+		rb, err := json.Marshal(cap)
+		if err != nil {
+			return
+		}
+		w := bufio.NewWriter(conn)
+		w.WriteString(magic)
+		binary.Write(w, binary.BigEndian, uint32(len(rb)))
+		w.Write(rb)
+		w.Flush()
+		return
+	}
+
 	// 节点发现握手：应答主机名后关闭
 	if h.Op == "discover" {
 		host, _ := os.Hostname()
@@ -541,6 +567,13 @@ func handleConn(conn net.Conn, outDir string, say func(string, ...any)) {
 	var total int64
 	for _, f := range h.Files {
 		total += f.Size
+	}
+	if h.Op != "send" {
+		return
+	}
+	if cap, err := GetDiskCapacity(outDir); err == nil && total >= 0 && uint64(total) > cap.Available {
+		say("[接收] 空间不足：需要 %s，可用 %s", Human(total), Human(int64(cap.Available)))
+		return
 	}
 	say("[接收] 来自 %s：共 %d 个文件，%s", remote, len(h.Files), Human(total))
 
@@ -634,4 +667,45 @@ func Human(n int64) string {
 // DebugProbe: 临时诊断入口（tmp-probe 用），返回握手应答原文
 func DebugProbe(cand, port string) (PeerInfo, bool) {
 	return probeDiscoverHandshakeTO(cand, port, 3*time.Second, 2*time.Second)
+}
+
+// QueryReceiveCapacity queries the destination of file transfers.
+func QueryReceiveCapacity(addr string) (DiskCapacity, error) {
+	conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	if err != nil {
+		return DiskCapacity{}, err
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(3 * time.Second))
+	hb, _ := json.Marshal(header{Op: "capacity"})
+	if _, err = io.WriteString(conn, magic); err != nil {
+		return DiskCapacity{}, err
+	}
+	if err = binary.Write(conn, binary.BigEndian, uint32(len(hb))); err != nil {
+		return DiskCapacity{}, err
+	}
+	if _, err = conn.Write(hb); err != nil {
+		return DiskCapacity{}, err
+	}
+	var prefix [4]byte
+	if _, err = io.ReadFull(conn, prefix[:]); err != nil {
+		return DiskCapacity{}, err
+	}
+	if string(prefix[:]) != magic {
+		return DiskCapacity{}, fmt.Errorf("invalid capacity response")
+	}
+	var n uint32
+	if err = binary.Read(conn, binary.BigEndian, &n); err != nil {
+		return DiskCapacity{}, err
+	}
+	if n > 4096 {
+		return DiskCapacity{}, fmt.Errorf("capacity response too large")
+	}
+	b := make([]byte, n)
+	if _, err = io.ReadFull(conn, b); err != nil {
+		return DiskCapacity{}, err
+	}
+	var cap DiskCapacity
+	err = json.Unmarshal(b, &cap)
+	return cap, err
 }

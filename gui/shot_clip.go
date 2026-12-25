@@ -26,10 +26,12 @@ import (
 // core.ClipboardMu（串行化 GUI 与后台同步），并原子地写入 PNG + CF_DIB 双格式。
 func setClipboardDIB(hwnd win.HWND, bgra []byte, w, h int) bool {
 	// 尺寸与数据长度必须严格一致，否则 bgraToRGBA 会越界读。
-	if w <= 0 || h <= 0 || len(bgra) != w*h*4 {
+	// 校验失败直接返回 false：宁可提示"复制失败"，也不能把一张 1×1 的坏图
+	// 悄悄写进剪贴板冒充成功。
+	img, err := bgraToRGBA(bgra, w, h)
+	if err != nil {
 		return false
 	}
-	img := bgraToRGBA(bgra, w, h)
 	var buf bytes.Buffer
 	if err := png.Encode(&buf, img); err != nil {
 		return false

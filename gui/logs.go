@@ -10,10 +10,12 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 )
 
 var (
+	logMu      sync.Mutex
 	logFile    *os.File
 	logDay     string
 	logFileDir string
@@ -54,7 +56,7 @@ func openLogFile() {
 	cutoff := time.Now().AddDate(0, 0, -7)
 	if ents, err := os.ReadDir(dir); err == nil {
 		for _, e := range ents {
-			if e.IsDir() || !strings.HasPrefix(e.Name(), "etf-") || !strings.HasSuffix(e.Name(), ".log") {
+			if e.Name() == "etf-crash.log" || e.IsDir() || !strings.HasPrefix(e.Name(), "etf-") || !strings.HasSuffix(e.Name(), ".log") {
 				continue
 			}
 			if fi, err := e.Info(); err == nil && fi.ModTime().Before(cutoff) {
@@ -86,6 +88,8 @@ func rotateLog() {
 
 // writeLog: 追加一行到文件（并发安全度足够：单次 Write）
 func writeLog(msg string) {
+	logMu.Lock()
+	defer logMu.Unlock()
 	if logFile == nil {
 		return
 	}
@@ -98,6 +102,8 @@ func writeLog(msg string) {
 
 // logFilePathOf: 当天日志文件完整路径（可能为空）
 func logFilePathOf() string {
+	logMu.Lock()
+	defer logMu.Unlock()
 	if logFile == nil {
 		return ""
 	}

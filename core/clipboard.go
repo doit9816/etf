@@ -29,6 +29,8 @@ type ClipReadResult struct {
 
 // ClipSync: 剪贴板同步控制器。
 type ClipSync struct {
+	changed   <-chan struct{}
+	sequence  func() uint32
 	from      string
 	readClip  func() ClipReadResult
 	writeClip func(kind string, data []byte) error
@@ -86,7 +88,11 @@ func (cs *ClipSync) Start() {
 	}
 	cs.running = true
 	// 启动时把当前剪贴板作为基线，避免开启瞬间把已有内容广播出去
-	if cs.readClip != nil {
+	var baseline uint32
+	if cs.sequence != nil {
+		baseline = cs.sequence()
+	}
+	if baseline == 0 && cs.readClip != nil {
 		if r := cs.readClip(); r.Ok {
 			cs.lastLocalFP = clipFingerprint(r.Kind, r.Data)
 		}
@@ -95,10 +101,9 @@ func (cs *ClipSync) Start() {
 	cs.suppressUntil = time.Time{}
 	cs.stopCh = make(chan struct{})
 	stopCh := cs.stopCh
-	cs.mu.Unlock()
-
 	gClipSync.Store(cs)
-	go cs.pollLoop(stopCh)
+	cs.mu.Unlock()
+	go cs.pollLoop(stopCh, baseline)
 	cs.say("[剪贴板] 同步已开启：本机复制的内容会自动发给所有在线设备")
 }
 
@@ -113,10 +118,8 @@ func (cs *ClipSync) Stop() {
 	if cs.stopCh != nil {
 		close(cs.stopCh)
 	}
+	gClipSync.CompareAndSwap(cs, nil)
 	cs.mu.Unlock()
-	if gClipSync.Load() == cs {
-		gClipSync.Store(nil)
-	}
 	cs.say("[剪贴板] 同步已关闭")
 }
 
@@ -126,32 +129,50 @@ func (cs *ClipSync) IsRunning() bool {
 	return cs.running
 }
 
-func (cs *ClipSync) pollLoop(stopCh chan struct{}) {
+func (cs *ClipSync) pollLoop(stopCh chan struct{}, last uint32) {
 	defer RecoverPanic("clipPollLoop")
-	t := time.NewTicker(700 * time.Millisecond)
+	interval := 700 * time.Millisecond
+	if cs.changed != nil {
+		interval = 3 * time.Second
+	}
+	t := time.NewTicker(interval)
 	defer t.Stop()
 	for {
 		select {
 		case <-stopCh:
 			return
+		case <-cs.changed:
 		case <-t.C:
-			cs.pollOnce()
 		}
+		var seq uint32
+		if cs.sequence != nil {
+			seq = cs.sequence()
+			if seq != 0 && seq == last {
+				continue
+			}
+		}
+		if cs.readClip == nil || cs.writeClip == nil || cs.peers == nil {
+			continue
+		}
+		r := cs.readClip()
+		if !r.Ok || len(r.Data) == 0 {
+			continue
+		}
+		// A newer copy may have arrived during delayed rendering. Retry on
+		// its notification or the next tick instead of sending stale data.
+		if seq != 0 && cs.sequence() != seq {
+			continue
+		}
+		last = seq
+		cs.broadcastChange(stopCh, r)
 	}
 }
 
-func (cs *ClipSync) pollOnce() {
-	if cs.readClip == nil || cs.writeClip == nil || cs.peers == nil {
-		return
-	}
-	r := cs.readClip()
-	if !r.Ok || len(r.Data) == 0 {
-		return
-	}
+func (cs *ClipSync) broadcastChange(stopCh chan struct{}, r ClipReadResult) {
 	fp := clipFingerprint(r.Kind, r.Data)
 
 	cs.mu.Lock()
-	if !cs.running {
+	if !cs.running || cs.stopCh != stopCh {
 		cs.mu.Unlock()
 		return
 	}

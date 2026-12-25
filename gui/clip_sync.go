@@ -27,10 +27,7 @@ func (g *etfGUI) applyClipSync(on bool) {
 		if g.clipSync != nil && g.clipSync.IsRunning() {
 			return
 		}
-		g.clipSync = core.NewClipSync(
-			"", // 用本机 hostname
-			core.ClipboardRead,
-			core.ClipboardWrite,
+		g.clipSync = core.NewWindowsClipSync(
 			g.clipPeers,
 			func(s string) { g.logf("%s", s) },
 		)

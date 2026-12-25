@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -90,7 +91,11 @@ type shotMgr struct {
 	pins       map[win.HWND]*pinWindow
 	pinsHidden bool
 
-	lastBeat time.Time // 心跳：热键线程最近一次处理 watchdog 消息的时间
+	lastBeat  atomic.Int64 // 最近一次心跳的 UnixNano
+	shotBusy  atomic.Bool  // 截图选择和后续处理尚未完成
+	hotReqMu  sync.Mutex
+	hotReqSeq uintptr
+	hotReqs   map[uintptr]*hotApplyReq
 
 	// 主线程 → 热键线程 的 pin/清空请求
 	pinReqs   map[int]string
@@ -258,36 +263,66 @@ func (m *shotMgr) trigger(id int) {
 	}
 }
 
-// setHotkey: 设置单个热键（可跨线程调用，同步等结果）
+// 请求由 Go 持有，窗口消息只传递编号。
+func (m *shotMgr) postHotRequest(req *hotApplyReq) bool {
+	m.hotReqMu.Lock()
+	if m.hotReqs == nil {
+		m.hotReqs = make(map[uintptr]*hotApplyReq)
+	}
+	m.hotReqSeq++
+	id := m.hotReqSeq
+	m.hotReqs[id] = req
+	m.hotReqMu.Unlock()
+	if win.PostMessage(m.hwnd, hfWM_APP_APPLY_HOT, 0, id) == 0 {
+		m.removeHotRequest(id)
+		return false
+	}
+	return true
+}
+
+func (m *shotMgr) removeHotRequest(id uintptr) *hotApplyReq {
+	m.hotReqMu.Lock()
+	defer m.hotReqMu.Unlock()
+	req := m.hotReqs[id]
+	delete(m.hotReqs, id)
+	return req
+}
+
 func (m *shotMgr) setHotkey(id int, val string) error {
 	if m.hwnd == 0 {
 		return fmt.Errorf("热键线程未就绪")
 	}
 	req := &hotApplyReq{id: id, val: val, result: make(chan error, 1)}
-	win.PostMessage(m.hwnd, hfWM_APP_APPLY_HOT, 0, uintptr(unsafe.Pointer(req)))
+	if !m.postHotRequest(req) {
+		return fmt.Errorf("热键请求发送失败")
+	}
 	select {
 	case err := <-req.result:
 		return err
 	case <-time.After(2 * time.Second):
 		return fmt.Errorf("热键设置超时")
+	case <-m.exited:
+		return fmt.Errorf("热键线程已退出")
 	}
 }
 
-// applyAllAsync: 异步重注册全部热键（启动时/禁用开关切换时）
 func (m *shotMgr) applyAllAsync() {
 	if m.hwnd == 0 {
 		return
 	}
-	req := &hotApplyReq{id: 0, val: "", result: make(chan error, 1)}
-	win.PostMessage(m.hwnd, hfWM_APP_APPLY_HOT, 0, uintptr(unsafe.Pointer(req)))
+	req := &hotApplyReq{result: make(chan error, 1)}
+	if !m.postHotRequest(req) {
+		return
+	}
 	go func() {
 		defer shotRecover("hotApplyWait")
 		select {
 		case err := <-req.result:
-			if err != nil {
+			if err != nil && m.g != nil {
 				m.g.logf("[热键] %v", err)
 			}
 		case <-time.After(2 * time.Second):
+		case <-m.exited:
 		}
 	}()
 }
@@ -437,7 +472,7 @@ func (m *shotMgr) watchdog() {
 	defer shotRecover("shotWatchdog")
 	const beatInterval = 3 * time.Second
 	const deadAfter = 8 * time.Second
-	m.lastBeat = time.Now()
+	m.lastBeat.Store(time.Now().UnixNano())
 	t := time.NewTicker(beatInterval)
 	defer t.Stop()
 	for range t.C {
@@ -450,7 +485,7 @@ func (m *shotMgr) watchdog() {
 			continue
 		}
 		win.PostMessage(m.hwnd, hfWM_APP_HEARTBEAT, 0, 0)
-		if time.Since(m.lastBeat) > deadAfter {
+		if time.Since(time.Unix(0, m.lastBeat.Load())) > deadAfter {
 			m.g.logf("[热键] 消息循环无响应（超过 %v 未处理心跳），热键/截屏按钮将失灵", deadAfter)
 		}
 	}
@@ -482,7 +517,10 @@ func shotWndProc(hwnd, msg, wp, lp uintptr) (ret uintptr) {
 		m.doAction(int(wp))
 		return 0
 	case hfWM_APP_APPLY_HOT:
-		req := (*hotApplyReq)(unsafe.Pointer(lp))
+		req := m.removeHotRequest(lp)
+		if req == nil {
+			return 0
+		}
 		if req.id == 0 {
 			req.result <- m.applyAll()
 		} else {
@@ -502,7 +540,7 @@ func shotWndProc(hwnd, msg, wp, lp uintptr) (ret uintptr) {
 		m.clearShots()
 		return 0
 	case hfWM_APP_HEARTBEAT:
-		m.lastBeat = time.Now()
+		m.lastBeat.Store(time.Now().UnixNano())
 		return 0
 	case hfWM_APP_QUIT:
 		m.cleanup()
@@ -657,11 +695,30 @@ func (m *shotMgr) applyOne(id int, val string) error {
 /* ---------------- 动作 ---------------- */
 
 func (m *shotMgr) doShot(copyToClip bool) {
+	if !m.shotBusy.CompareAndSwap(false, true) {
+		return
+	}
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			m.shotBusy.Store(false)
+		}
+	}()
 	sel, ok, _ := m.runOverlay()
 	if !ok || sel == nil {
 		m.g.logf("[截屏] 已取消")
 		return
 	}
+	// 图片编码、写盘和剪贴板操作不占用热键窗口的消息循环。
+	handedOff = true
+	go func() {
+		defer m.shotBusy.Store(false)
+		defer shotRecover("finishShot")
+		m.finishShot(sel, copyToClip)
+	}()
+}
+
+func (m *shotMgr) finishShot(sel *shotSel, copyToClip bool) {
 	saveFiles := m.saveEnabled()
 	// 标注已就地画进抓屏位图，overlay 一结束即出图；
 	// 工具栏「复制」/ Enter / 双击都走复制，不再有独立的标注窗口
@@ -701,9 +758,13 @@ func (m *shotMgr) doShot(copyToClip bool) {
 }
 
 func (m *shotMgr) savePNG(bgra []byte, w, h int) (string, error) {
+	// 先完成解码校验，再创建文件：校验失败时不该留下一个 0 字节的坏 PNG。
+	img, err := bgraToRGBA(bgra, w, h)
+	if err != nil {
+		return "", err
+	}
 	os.MkdirAll(m.shotDir, 0o755)
 	path := filepath.Join(m.shotDir, time.Now().Format("20060102_150405")+".png")
-	img := bgraToRGBA(bgra, w, h)
 	f, err := os.Create(path)
 	if err != nil {
 		return "", err
@@ -718,9 +779,16 @@ func (m *shotMgr) savePNG(bgra []byte, w, h int) (string, error) {
 // bgraToRGBA: 预乘 BGRA → image.RGBA。
 // 尺寸与数据长度必须严格一致——这里以前只按 w*h 循环，一旦 len(bgra) 不足
 // 就是越界读；截屏选区尺寸来自 overlay，贴图尺寸来自剪贴板，都不能默认可信。
-func bgraToRGBA(bgra []byte, w, h int) *image.RGBA {
-	if w <= 0 || h <= 0 || w > 1<<14 || h > 1<<14 || len(bgra) != w*h*4 {
-		return image.NewRGBA(image.Rect(0, 0, 1, 1))
+//
+// 校验不过必须返回 error，不能再像以前那样悄悄返回 1×1 的空图：
+// 调用方（savePNG / setClipboardDIB）会把空图编码成 PNG 落盘或写进剪贴板，
+// 报"已保存/已复制"，用户拿到的却是一张坏图，事后无从排查。
+func bgraToRGBA(bgra []byte, w, h int) (*image.RGBA, error) {
+	if w <= 0 || h <= 0 || w > 1<<14 || h > 1<<14 {
+		return nil, fmt.Errorf("尺寸非法: %d×%d", w, h)
+	}
+	if len(bgra) != w*h*4 {
+		return nil, fmt.Errorf("像素长度与尺寸不符: %d×%d 需要 %d 字节，实际 %d 字节", w, h, w*h*4, len(bgra))
 	}
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
 	for i := 0; i < w*h; i++ {
@@ -729,7 +797,7 @@ func bgraToRGBA(bgra []byte, w, h int) *image.RGBA {
 		img.Pix[i*4+2] = bgra[i*4+0]
 		img.Pix[i*4+3] = bgra[i*4+3]
 	}
-	return img
+	return img, nil
 }
 
 func (m *shotMgr) doPin() {

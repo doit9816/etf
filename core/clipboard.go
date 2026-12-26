@@ -29,21 +29,23 @@ type ClipReadResult struct {
 
 // ClipSync: 剪贴板同步控制器。
 type ClipSync struct {
-	changed   <-chan struct{}
-	sequence  func() uint32
-	from      string
-	readClip  func() ClipReadResult
-	writeClip func(kind string, data []byte) error
-	peers     func() []PeerInfo
-	logf      func(string)
+	confirmEmpty func() bool
+	transfer     sync.Mutex
+	received     map[string][2]int64
+	session      int64
+	changed      <-chan struct{}
+	sequence     func() uint32
+	from         string
+	readClip     func() ClipReadResult
+	writeClip    func(kind string, data []byte) error
+	peers        func() []PeerInfo
+	logf         func(string)
 
-	mu            sync.Mutex
-	running       bool
-	lastLocalFP   string    // 上次本机读到的内容指纹
-	suppressFP    string    // 收到远端内容写入后，下一次轮询应抑制的指纹（防回环）
-	suppressUntil time.Time // 收到远端内容后的静默期截止；期间轮询不广播（兼容格式转换导致的指纹不一致）
-	seq           int64
-	stopCh        chan struct{}
+	mu          sync.Mutex
+	running     bool
+	lastLocalFP string // 上次本机读到的内容指纹
+	seq         int64
+	stopCh      chan struct{}
 }
 
 // 全局引用：handleConn 收到 clip 消息时据此写入本机剪贴板。
@@ -59,6 +61,7 @@ var gClipSync atomic.Pointer[ClipSync]
 //
 // 因此所有剪贴板读写入口（core 的平台读写 + GUI 截图复制/贴图）都必须持有这把锁。
 var ClipboardMu sync.Mutex
+var platformClipboardEmpty func() bool
 
 // NewClipSync: 创建同步控制器。readClip/writeClip/peers 由平台 GUI 注入。
 func NewClipSync(from string,
@@ -70,7 +73,7 @@ func NewClipSync(from string,
 	if from == "" {
 		from, _ = os.Hostname()
 	}
-	return &ClipSync{from: CleanHostname(from), readClip: readClip, writeClip: writeClip, peers: peers, logf: logf}
+	return &ClipSync{confirmEmpty: platformClipboardEmpty, from: CleanHostname(from), readClip: readClip, writeClip: writeClip, peers: peers, logf: logf}
 }
 
 func (cs *ClipSync) say(s string) {
@@ -87,6 +90,7 @@ func (cs *ClipSync) Start() {
 		return
 	}
 	cs.running = true
+	cs.session = time.Now().UnixNano()
 	// 启动时把当前剪贴板作为基线，避免开启瞬间把已有内容广播出去
 	var baseline uint32
 	if cs.sequence != nil {
@@ -97,8 +101,6 @@ func (cs *ClipSync) Start() {
 			cs.lastLocalFP = clipFingerprint(r.Kind, r.Data)
 		}
 	}
-	cs.suppressFP = ""
-	cs.suppressUntil = time.Time{}
 	cs.stopCh = make(chan struct{})
 	stopCh := cs.stopCh
 	gClipSync.Store(cs)
@@ -154,17 +156,19 @@ func (cs *ClipSync) pollLoop(stopCh chan struct{}, last uint32) {
 		if cs.readClip == nil || cs.writeClip == nil || cs.peers == nil {
 			continue
 		}
-		r := cs.readClip()
-		if !r.Ok || len(r.Data) == 0 {
-			continue
-		}
-		// A newer copy may have arrived during delayed rendering. Retry on
-		// its notification or the next tick instead of sending stale data.
-		if seq != 0 && cs.sequence() != seq {
-			continue
-		}
-		last = seq
-		cs.broadcastChange(stopCh, r)
+		func() {
+			cs.transfer.Lock()
+			defer cs.transfer.Unlock()
+			r := cs.readClip()
+			if !r.Ok || len(r.Data) == 0 {
+				return
+			}
+			if seq != 0 && cs.sequence() != seq {
+				return
+			}
+			last = seq
+			cs.broadcastChange(stopCh, r)
+		}()
 	}
 }
 
@@ -176,52 +180,52 @@ func (cs *ClipSync) broadcastChange(stopCh chan struct{}, r ClipReadResult) {
 		cs.mu.Unlock()
 		return
 	}
-	// 静默期：刚收到远端内容后的一段时间内，任何变化都视为回显，不广播。
-	// 大图经格式转换（PNG↔DIB↔NSImage）后指纹会变，纯指纹抑制不可靠，必须用时间兜底。
-	if time.Now().Before(cs.suppressUntil) {
-		cs.lastLocalFP = fp // 更新日期线，静默期结束后不会把这份内容当新变化
-		cs.mu.Unlock()
-		return
-	}
 	if fp == cs.lastLocalFP { // 没变化
 		cs.mu.Unlock()
 		return
 	}
-	if fp == cs.suppressFP { // 这是刚从远端同步来的内容，抑制回环
-		cs.suppressFP = ""
-		cs.lastLocalFP = fp
-		cs.mu.Unlock()
-		return
-	}
+
 	cs.lastLocalFP = fp
 	cs.seq++
 	seq := cs.seq
+	session := cs.session
 	from := cs.from
 	cs.mu.Unlock()
 
+	if len(r.Data) > 23<<20 {
+		cs.say("[剪贴板] 内容超过 23 MiB，仅保留在本机")
+		return
+	}
 	peers := cs.peers()
 	if len(peers) == 0 {
 		return
 	}
 	cs.say("[剪贴板] 本机复制了" + clipKindName(r.Kind) + "，广播到 " + itoa(len(peers)) + " 台设备")
 	for _, p := range peers {
-		go sendClip(p.IP+":"+p.Port, r.Kind, r.Data, from, seq)
+		go sendClipSession(p.IP+":"+p.Port, r.Kind, r.Data, from, seq, session)
 	}
 }
 
 // sendClip: 向单个设备发送剪贴板内容（fire-and-forget，不阻塞主流程）。
 func sendClip(addr, kind string, data []byte, from string, seq int64) {
+	sendClipSession(addr, kind, data, from, seq, 0)
+}
+func sendClipSession(addr, kind string, data []byte, from string, seq, session int64) {
 	defer RecoverPanic("sendClip")
 	conn, err := net.DialTimeout("tcp", addr, 3*time.Second)
 	if err != nil {
 		return
 	}
 	defer conn.Close()
-	cd := &clipData{Kind: kind, Data: data, From: from, Seq: seq}
+	cd := &clipData{Kind: kind, Data: data, From: from, Seq: seq, Session: session}
 	hb, err := json.Marshal(header{Op: "clip", Clip: cd})
 	if err != nil {
 		return
 	}
+	if len(hb) > maxHeader {
+		return
+	}
+	conn.SetWriteDeadline(time.Now().Add(30 * time.Second))
 	w := bufio.NewWriterSize(conn, 1<<20)
 	w.WriteString(magic)
 	binary.Write(w, binary.BigEndian, uint32(len(hb)))
@@ -239,68 +243,85 @@ func handleClipReceived(cd *clipData) {
 		return
 	}
 
+	cs.transfer.Lock()
+	defer cs.transfer.Unlock()
+	if !cs.IsRunning() || cs != gClipSync.Load() {
+		return
+	}
+	if cd.Kind != "text" && cd.Kind != "image" {
+		return
+	}
+	if cd.Session > 0 && cd.Seq > 0 {
+		if cs.received == nil {
+			cs.received = make(map[string][2]int64)
+		}
+		prev, known := cs.received[cd.From]
+		if cd.Session < prev[0] || (cd.Session == prev[0] && cd.Seq <= prev[1]) {
+			return
+		}
+		if !known && len(cs.received) >= 256 {
+			return
+		}
+		cs.received[cd.From] = [2]int64{cd.Session, cd.Seq}
+	}
 	// 写入前备份本机剪贴板。若写入过程异常导致剪贴板被清空，用它恢复，
 	// 避免用户"复制的东西全没了、粘贴是空的"。
+	var before uint32
+	if cs.sequence != nil {
+		before = cs.sequence()
+	}
 	var backup ClipReadResult
 	if cs.readClip != nil {
 		backup = cs.readClip()
 	}
 
-	// 关键：写入前后都必须设抑制指纹，防止 700ms 轮询在写入与回读之间
-	// 抢先读到新内容并误当成「本机复制」广播回去（A→B→A 回环）。
-	cs.mu.Lock()
-	cs.suppressFP = clipFingerprint(cd.Kind, cd.Data)  // 先按收到内容设
-	cs.lastLocalFP = cs.suppressFP                     // 同步基线，双保险
-	cs.suppressUntil = time.Now().Add(3 * time.Second) // 静默期：大图格式转换后指纹会变，靠时间兜底抑制回环
-	cs.mu.Unlock()
-
-	writeErr := cs.writeClip(cd.Kind, cd.Data)
-	if writeErr != nil {
-		cs.say("[剪贴板] 写入本机失败: " + writeErr.Error())
-		// 写入失败可能已清空剪贴板，尝试恢复备份
-		if backup.Ok && len(backup.Data) > 0 {
-			if err := cs.writeClip(backup.Kind, backup.Data); err != nil {
-				cs.say("[剪贴板] 恢复本机剪贴板失败: " + err.Error())
-			} else {
-				cs.say("[剪贴板] 已恢复写入前的本机剪贴板")
-			}
-		}
+	if cs.sequence != nil && before != 0 && cs.sequence() != before {
+		cs.say("[剪贴板] 本机刚复制了新内容，跳过本次远端写入")
 		return
 	}
-
-	// 回读实际内容，修正抑制指纹（兼容各平台写入后的格式转换，如 UTF-8/UTF-16、PNG 重新编码）
+	if backup.Ok && clipFingerprint(backup.Kind, backup.Data) == clipFingerprint(cd.Kind, cd.Data) {
+		cs.mu.Lock()
+		cs.lastLocalFP = clipFingerprint(cd.Kind, cd.Data)
+		cs.mu.Unlock()
+		return
+	}
+	err := cs.writeClip(cd.Kind, cd.Data)
+	if err != nil {
+		cs.say("[剪贴板] 写入本机失败: " + err.Error())
+	}
+	// 回读失败也可能是占用或不支持的格式，不能直接覆盖用户的新复制。
 	r := cs.readClip()
 	if !r.Ok || len(r.Data) == 0 {
-		// 写入"成功"但回读为空——剪贴板被异常清空，恢复备份。
-		cs.say("[剪贴板] 警告：写入后剪贴板为空")
-		if backup.Ok && len(backup.Data) > 0 {
-			if err := cs.writeClip(backup.Kind, backup.Data); err != nil {
-				cs.say("[剪贴板] 恢复本机剪贴板失败: " + err.Error())
-			} else {
-				cs.say("[剪贴板] 已恢复写入前的本机剪贴板")
-				// 用恢复后的内容重设抑制基线
-				if rr := cs.readClip(); rr.Ok {
-					fp := clipFingerprint(rr.Kind, rr.Data)
-					cs.mu.Lock()
-					cs.suppressFP = fp
-					cs.lastLocalFP = fp
-					cs.suppressUntil = time.Now().Add(3 * time.Second)
-					cs.mu.Unlock()
-				}
-			}
+		time.Sleep(50 * time.Millisecond)
+		r = cs.readClip()
+	}
+	if !r.Ok || len(r.Data) == 0 {
+		if cs.confirmEmpty != nil && !cs.confirmEmpty() {
+			cs.say("[剪贴板] 无法确认剪贴板为空，保留当前内容")
+			return
 		}
+		if !backup.Ok || len(backup.Data) == 0 {
+			return
+		}
+		if e := cs.writeClip(backup.Kind, backup.Data); e != nil {
+			cs.say("[剪贴板] 恢复本机剪贴板失败: " + e.Error())
+			return
+		}
+		r = backup
+		cs.say("[剪贴板] 已恢复写入前的本机剪贴板")
+	} else if err != nil {
+		return
+	} else {
+		cs.say("[剪贴板] 已接收来自 " + cd.From + " 的" + clipKindName(cd.Kind))
+	}
+	fp := clipFingerprint(r.Kind, r.Data)
+	if r.Kind != cd.Kind || (r.Kind == "text" && fp != clipFingerprint(cd.Kind, cd.Data)) {
 		return
 	}
-	cs.say("[剪贴板] 已接收来自 " + cd.From + " 的" + clipKindName(cd.Kind))
-	fp := clipFingerprint(r.Kind, r.Data)
 	cs.mu.Lock()
-	cs.suppressFP = fp
 	cs.lastLocalFP = fp
-	cs.suppressUntil = time.Now().Add(3 * time.Second) // 回读后重新计时
 	cs.mu.Unlock()
 }
-
-// clipFingerprint: 内容指纹（平台无关）。
 func clipFingerprint(kind string, data []byte) string {
 	h := sha256.New()
 	h.Write([]byte(kind))

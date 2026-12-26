@@ -133,18 +133,21 @@ type fyneGUI struct {
 	exitOnClose   bool
 	shareOn       bool
 
-	mu        sync.Mutex
-	netMu     sync.Mutex // 串行化 ensureNet（组网+启接收），避免多入口并发重复组网/重复监听
-	busy      bool
-	scanning  bool
-	peers     []core.PeerInfo
-	receiver  *core.ReceiveListener
-	localVIP  string
-	code      string        // 连接码快照：输入框变化时在主线程更新，供后台协程安全读取
-	netName   string        // 当前已组网所用的连接码（用于判断改码后是否需要重新组网）
-	cfgReady  bool          // 控件全部创建完成（此前不把改动写回配置，避免清空未赋值字段）
-	pollDone  chan struct{} // 关闭即停止设备自动刷新轮询
-	pollStart bool          // 防止重复启动轮询协程
+	mu            sync.Mutex
+	netMu         sync.Mutex // 串行化 ensureNet（组网+启接收），避免多入口并发重复组网/重复监听
+	busy          bool
+	scanning      bool
+	peers         []core.PeerInfo
+	receiver      *core.ReceiveListener
+	netEpoch      uint64
+	resumeNetwork string
+	scanEpoch     uint64
+	localVIP      string
+	code          string        // 连接码快照：输入框变化时在主线程更新，供后台协程安全读取
+	netName       string        // 当前已组网所用的连接码（用于判断改码后是否需要重新组网）
+	cfgReady      bool          // 控件全部创建完成（此前不把改动写回配置，避免清空未赋值字段）
+	pollDone      chan struct{} // 关闭即停止设备自动刷新轮询
+	pollStart     bool          // 防止重复启动轮询协程
 }
 
 // codeText: 当前连接码快照。
@@ -172,7 +175,12 @@ func (g *fyneGUI) logf(format string, a ...any) {
 
 func (g *fyneGUI) setStatus(s string) { g.ui(func() { g.statusLB.SetText(s) }) }
 func (g *fyneGUI) setBar(v float64)   { g.ui(func() { g.bar.SetValue(v) }) }
-func (g *fyneGUI) recvDir() string    { return g.saveLE.Text }
+func (g *fyneGUI) recvDir() string {
+	if d := strings.TrimSpace(g.saveLE.Text); d != "" {
+		return d
+	}
+	return dlDirOf()
+}
 
 func main() {
 	// 扫描子进程分支：必须放在单实例检测之前——子进程不抢端口、扫描完立即退出
@@ -246,6 +254,9 @@ func main() {
 	g.saveLE = widget.NewEntry()
 	g.saveLE.PlaceHolder = "默认: ~/" + filepath.Base(dlDirOf())
 	g.saveLE.Text = cfg.SaveDir
+	if strings.TrimSpace(cfg.SaveDir) == "" {
+		g.saveLE.Text = dlDirOf()
+	}
 	g.peerSel = widget.NewSelect([]string{}, nil)
 	g.shareLE = widget.NewEntry()
 	g.shareLE.PlaceHolder = "默认: 接收目录"
@@ -427,14 +438,25 @@ func main() {
 			// 排在它后面会让共享迟迟不生效，对方挂载一路报"找不到网络路径"。
 			if cfg.ShareOn && cfg.ShareDir != "" {
 				g.logf("[共享] 检测到共享开关开启，自动恢复…")
-				g.onShareToggle()
+				g.ui(func() {
+					g.mu.Lock()
+					ready := g.netName == cfg.Name && g.shareSrv == nil
+					g.mu.Unlock()
+					if g.shareOn && ready {
+						g.onShareToggle()
+					}
+				})
 			} else {
 				g.logf("[共享] 未自动恢复 share_on=%v share_dir=%q", cfg.ShareOn, cfg.ShareDir)
 			}
 			// 上次开着剪贴板同步：自动恢复（此时已连网）
 			if cfg.ClipSync && clipSupported {
 				g.logf("[剪贴板] 检测到同步开关开启，自动恢复…")
-				g.applyClipSync(true)
+				g.ui(func() {
+					if g.isConnected() && g.clipSyncCB.Checked {
+						g.applyClipSync(true)
+					}
+				})
 			}
 			// 扫描放最后、且延后 2 秒：避免它立刻用「正在搜索设备」覆盖共享状态提示
 			go func() {
@@ -480,24 +502,34 @@ func (g *fyneGUI) ensureNet(name string) error {
 		g.logf("[网络] 连接码已变更（%s → %s），重新组网…", prev, name)
 		// 共享与剪贴板同步都绑在旧网络的虚拟 IP 上，必须先停掉
 		g.stopShare()
-		g.shareOn = false
-		g.ui(func() { g.shareBtn.SetText(shareStartTx) })
-		g.stopClipSync()
+		fyne.DoAndWait(func() { g.shareOn = false; g.shareBtn.SetText(shareStartTx); g.stopClipSync(); saveCfg(g.currentCfg()) })
 		g.stopPolling()
 		g.mu.Lock()
+		old := g.receiver
+		g.receiver = nil
+		g.localVIP = ""
+		g.netName = ""
+		g.netEpoch++
 		g.peers = nil
 		g.mu.Unlock()
+		if old != nil {
+			old.Stop()
+		}
+		g.syncConnectBtn()
 	}
 	vip, err := core.EnsureNetwork(name, core.DefaultSecret, nil, 3, "", func(s string) { g.logf("%s", s) })
 	if err != nil {
 		return err
 	}
 	g.mu.Lock()
+	g.netEpoch++
 	g.localVIP = vip
 	g.netName = name
 	g.mu.Unlock()
 
-	rl, err := core.StartReceiver(defaultPort, g.recvDir(), func(msg string) {
+	var recvDir string
+	fyne.DoAndWait(func() { recvDir = g.recvDir() })
+	rl, err := core.StartReceiver(defaultPort, recvDir, func(msg string) {
 		g.logf("%s", msg)
 		// 单个文件落盘完成（"[接收] 名字（大小）← 路径"）：缩在托盘时弹系统通知
 		if strings.HasPrefix(msg, "[接收] ") && strings.Contains(msg, "←") {
@@ -510,7 +542,7 @@ func (g *fyneGUI) ensureNet(name string) error {
 	g.mu.Lock()
 	g.receiver = rl
 	g.mu.Unlock()
-	g.logf("[网络] 已连接，本机地址: %s（接收目录: %s）", vip, g.recvDir())
+	g.logf("[网络] 已连接，本机地址: %s（接收目录: %s）", vip, recvDir)
 	g.syncConnectBtn()
 	return nil
 }
@@ -557,6 +589,7 @@ func (g *fyneGUI) onDisconnect() {
 	g.mu.Lock()
 	if g.busy {
 		g.mu.Unlock()
+		g.setStatus("当前任务尚未完成，请稍后重试")
 		return
 	}
 	g.busy = true
@@ -569,8 +602,12 @@ func (g *fyneGUI) onDisconnect() {
 			g.mu.Unlock()
 		}()
 
+		g.netMu.Lock()
+		defer g.netMu.Unlock()
 		g.mu.Lock()
 		rl := g.receiver
+		g.netEpoch++
+		g.resumeNetwork = g.netName
 		g.receiver = nil
 		g.localVIP = ""
 		g.netName = ""
@@ -578,7 +615,8 @@ func (g *fyneGUI) onDisconnect() {
 		g.mu.Unlock()
 
 		g.stopPolling()
-		g.stopClipSync() // 断开网络时停止剪贴板同步（勾选状态保留，重连后自动恢复）
+		g.stopShare()
+		fyne.DoAndWait(func() { g.shareBtn.SetText(shareStartTx); g.stopClipSync() }) // 断开网络时停止剪贴板同步（勾选状态保留，重连后自动恢复）
 
 		if rl != nil {
 			rl.Stop()
@@ -605,16 +643,21 @@ func (g *fyneGUI) onDisconnect() {
 // 点共享/挂载全部提示「程序正忙」。独立 scanning 标志只防止并发扫描。
 func (g *fyneGUI) refreshPeersAsync() {
 	g.mu.Lock()
-	if g.scanning {
+	if g.scanning && g.scanEpoch == g.netEpoch {
 		g.mu.Unlock()
+		g.setStatus("正在扫描设备，请稍候…")
 		return
 	}
+	epoch := g.netEpoch
+	g.scanEpoch = epoch
 	g.scanning = true
 	g.mu.Unlock()
 	go func() {
 		defer func() {
 			g.mu.Lock()
-			g.scanning = false
+			if epoch == g.scanEpoch {
+				g.scanning = false
+			}
 			g.mu.Unlock()
 		}()
 		g.refreshPeers()
@@ -623,6 +666,7 @@ func (g *fyneGUI) refreshPeersAsync() {
 
 func (g *fyneGUI) refreshPeers() {
 	g.mu.Lock()
+	epoch := g.netEpoch
 	vip := g.localVIP
 	g.mu.Unlock()
 	if vip == "" {
@@ -633,6 +677,10 @@ func (g *fyneGUI) refreshPeers() {
 	peers := core.DiscoverPeers(vip+"/24", vip, defaultPort, func(s string) { g.logf("%s", s) })
 
 	g.mu.Lock()
+	if g.localVIP != vip || g.netEpoch != epoch {
+		g.mu.Unlock()
+		return
+	}
 	g.peers = peers
 	g.mu.Unlock()
 
@@ -655,8 +703,8 @@ func (g *fyneGUI) refreshPeers() {
 	})
 
 	if len(peers) == 0 {
-		g.setStatus("未发现设备：确认对方已连接网络（点「连接」）")
-		g.logf("[发现] 未发现设备。对方需连接同一连接码的网络")
+		g.setStatus("未发现设备，请核对双方连接码、虚拟网段和接收端口 9321")
+		g.logf("[发现] 未发现设备。仅扫描本机 %s 所在的 /24 网段，请核对双方连接码、虚拟地址及 9321 监听", vip)
 	} else if len(peers) == 1 {
 		g.setStatus("已发现 1 台设备，默认选中，可直接发送或挂载")
 		g.logf("[发现] 已发现 1 台设备，自动选中: %s", displayOf(peers[0]))
@@ -679,7 +727,7 @@ func displayOf(p core.PeerInfo) string {
 // 让后来上线的设备不用手动点「刷新」就自动出现在列表里。
 func (g *fyneGUI) startPolling() {
 	g.mu.Lock()
-	if g.pollStart {
+	if g.pollStart || g.localVIP == "" {
 		g.mu.Unlock()
 		return
 	}
@@ -715,14 +763,17 @@ func (g *fyneGUI) stopPolling() {
 // 变了也保留用户当前选中的目标（除非那台设备已下线）。
 func (g *fyneGUI) pollOnce() {
 	g.mu.Lock()
-	if g.scanning {
+	if g.scanning && g.scanEpoch == g.netEpoch {
 		g.mu.Unlock()
 		return
 	}
 	g.scanning = true
+	g.scanEpoch = g.netEpoch
+	epoch := g.netEpoch
 	vip := g.localVIP
-	prevSel := g.peerSel.Selected
 	g.mu.Unlock()
+	var prevSel string
+	fyne.DoAndWait(func() { prevSel = g.peerSel.Selected })
 	if vip == "" {
 		g.mu.Lock()
 		g.scanning = false
@@ -733,7 +784,13 @@ func (g *fyneGUI) pollOnce() {
 	peers := core.PollPeers(vip, defaultPort)
 
 	g.mu.Lock()
-	g.scanning = false
+	if g.scanEpoch == epoch {
+		g.scanning = false
+	}
+	if g.localVIP != vip || g.netEpoch != epoch {
+		g.mu.Unlock()
+		return
+	}
 	if !peersEqual(g.peers, peers) {
 		g.peers = peers
 	} else {
@@ -789,6 +846,8 @@ func peersEqual(a, b []core.PeerInfo) bool {
 
 // peerAddr: 从下拉框选中项解析 IP:端口
 func (g *fyneGUI) peerAddr(sel string) string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
 	for _, p := range g.peers {
 		if displayOf(p) == sel {
 			return core.NormalizeTo(p.IP + ":" + p.Port)
@@ -863,7 +922,8 @@ func (g *fyneGUI) send(paths []string) {
 			g.refreshPeers()
 		}
 
-		sel := g.peerSel.Selected
+		var sel string
+		fyne.DoAndWait(func() { sel = g.peerSel.Selected })
 		g.mu.Lock()
 		peers := g.peers
 		g.mu.Unlock()
@@ -877,7 +937,7 @@ func (g *fyneGUI) send(paths []string) {
 			g.logf("[发送] 未选择目标设备，已取消")
 			return
 		}
-		saveCfg(g.currentCfg())
+		g.ui(func() { saveCfg(g.currentCfg()) })
 
 		g.setStatus("发送中…")
 		start := time.Now()
@@ -937,10 +997,7 @@ func (g *fyneGUI) onBrowseDir() {
 			return
 		}
 		dir := lu.Path()
-		g.ui(func() {
-			g.saveLE.Text = dir
-			g.saveLE.Refresh()
-		})
+		g.saveLE.SetText(dir)
 		saveCfg(g.currentCfg())
 		g.logf("[接收] 保存目录已设置: %s（若已连接网络，下次连接后生效）", dir)
 	}, g.w)
@@ -949,6 +1006,31 @@ func (g *fyneGUI) onBrowseDir() {
 }
 
 // onConnectOnly: 连接网络 + 自动发现节点
+func (g *fyneGUI) resumeServices() {
+	g.ui(func() {
+		g.mu.Lock()
+		if g.localVIP == "" || g.resumeNetwork == "" {
+			g.mu.Unlock()
+			return
+		}
+		same := g.resumeNetwork == g.netName
+		g.resumeNetwork = ""
+		active := g.shareSrv != nil
+		g.mu.Unlock()
+		if !same {
+			g.shareOn = false
+			saveCfg(g.currentCfg())
+			return
+		}
+		if g.clipSyncCB.Checked {
+			g.applyClipSync(true)
+		}
+		if g.shareOn && !active {
+			g.onShareToggle()
+		}
+	})
+}
+
 func (g *fyneGUI) onConnectOnly() {
 	name, ok := g.validateSoft()
 	if !ok {
@@ -957,6 +1039,7 @@ func (g *fyneGUI) onConnectOnly() {
 	g.mu.Lock()
 	if g.busy {
 		g.mu.Unlock()
+		g.setStatus("当前任务尚未完成，请稍后重试")
 		return
 	}
 	g.busy = true
@@ -967,6 +1050,7 @@ func (g *fyneGUI) onConnectOnly() {
 			g.mu.Lock()
 			g.busy = false
 			g.mu.Unlock()
+			g.resumeServices()
 		}()
 		if err := g.ensureNet(name); err != nil {
 			g.setStatus("连接失败: " + err.Error())
@@ -984,6 +1068,7 @@ func (g *fyneGUI) onRefresh() {
 	busy, vip := g.busy, g.localVIP
 	g.mu.Unlock()
 	if busy {
+		g.setStatus("当前任务尚未完成，请稍后重试")
 		return
 	}
 	if vip == "" {
@@ -999,6 +1084,7 @@ func (g *fyneGUI) onRefresh() {
 				g.mu.Lock()
 				g.busy = false
 				g.mu.Unlock()
+				g.resumeServices()
 			}()
 			if err := g.ensureNet(name); err != nil {
 				g.setStatus("连接失败: " + err.Error())
@@ -1072,7 +1158,7 @@ func (g *fyneGUI) currentCfg() guiConfig {
 		c.Target = g.peerSel.Selected
 	}
 	if g.saveLE != nil {
-		c.SaveDir = g.saveLE.Text
+		c.SaveDir = g.recvDir()
 	}
 	if g.shareLE != nil {
 		c.ShareDir = g.shareLE.Text
@@ -1154,9 +1240,11 @@ func (g *fyneGUI) onBrowseShareDir() {
 
 // onShareToggle: 开始 / 停止共享
 func (g *fyneGUI) onShareToggle() {
-	if g.shareSrv != nil {
-		g.shareSrv.Stop()
-		g.shareSrv = nil
+	g.mu.Lock()
+	active := g.shareSrv != nil
+	g.mu.Unlock()
+	if active {
+		g.stopShare()
 		g.shareOn = false
 		saveCfg(g.currentCfg())
 		g.ui(func() { g.shareBtn.SetText(shareStartTx) })
@@ -1193,16 +1281,18 @@ func (g *fyneGUI) onShareToggle() {
 		vip := g.localVIP
 		g.mu.Unlock()
 
-		dir, port, ro := g.shareDir(), g.sharePort(), g.shareROCB.Checked
+		var dir, port string
+		var ro bool
+		fyne.DoAndWait(func() { dir, port, ro = g.shareDir(), g.sharePort(), g.shareROCB.Checked })
 		srv, err := core.StartShare(vip, port, dir, core.DefaultSecret, ro, g.logf)
 		if err != nil {
 			g.logf("[共享] 失败: %v", err)
 			g.setStatus("共享失败: " + err.Error())
 			if runtime.GOOS == "darwin" && strings.Contains(err.Error(), "本程序没有读取该目录的系统权限") {
 				g.ui(func() {
-					dialog.ShowCustomConfirm("需要允许访问共享目录", "打开隐私设置", "稍后", widget.NewLabel("macOS 已阻止 etf 快传读取此目录。打开设置后，在「隐私与安全性 → 文件与文件夹」中允许访问桌面，然后重试共享。也可以把共享目录改到 /Users/Shared。"), func(openSettings bool) {
+					dialog.ShowCustomConfirm("需要允许访问共享目录", "打开隐私设置", "稍后", widget.NewLabel("macOS 已阻止读取所选目录。\n请在「文件与文件夹」中允许访问对应目录，\n然后重试共享，或浏览选择其他目录。"), func(openSettings bool) {
 						if openSettings {
-							if e := exec.Command("open", "x-apple.systempreferences:com.apple.preference.security?Privacy_Desktop").Start(); e != nil {
+							if e := exec.Command("open", "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders").Start(); e != nil {
 								g.logf("[共享] 打开隐私设置失败: %v", e)
 							}
 						}
@@ -1211,12 +1301,15 @@ func (g *fyneGUI) onShareToggle() {
 			}
 			return
 		}
-		g.mu.Lock()
-		g.shareSrv = srv
-		g.mu.Unlock()
-		g.shareOn = true
-		g.persistShareCfg()
-		g.ui(func() { g.shareBtn.SetText("停止共享") })
+		fyne.DoAndWait(func() {
+			g.mu.Lock()
+			g.shareSrv = srv
+			g.mu.Unlock()
+			g.shareOn = true
+			g.shareLE.SetText(dir)
+			g.persistShareCfg()
+			g.shareBtn.SetText("停止共享")
+		})
 		g.setStatus(fmt.Sprintf("共享中: %s ← %s", dir, srv.Addr))
 		g.logf("[共享] 对方挂载: Finder ⌘K 输入 %s（用户 etf）", srv.Addr)
 	}()
@@ -1233,6 +1326,7 @@ func (g *fyneGUI) onMount() {
 	hasPeers := len(g.peers) > 0
 	if g.busy {
 		g.mu.Unlock()
+		g.setStatus("当前任务尚未完成，请稍后重试")
 		return
 	}
 	g.busy = true
@@ -1258,15 +1352,17 @@ func (g *fyneGUI) onMount() {
 		if !hasPeers {
 			g.refreshPeers() // 顺带把两个下拉都填好并自动选中第一台
 		}
-		ip := g.peerIP(g.mountSel.Selected)
+		var sel, port, drive string
+		fyne.DoAndWait(func() { sel, port, drive = g.mountSel.Selected, g.sharePort(), g.mountDrive() })
+		ip := g.peerIP(sel)
 		if ip == "" {
-			g.logf("[挂载] 未找到可挂载设备: sel=%q peers=%d", g.mountSel.Selected, len(g.peers))
+			g.logf("[挂载] 未找到可挂载设备: sel=%q", sel)
 			g.setStatus("未找到可挂载的设备，请确认对方已开启「开始共享」")
 			return
 		}
-		addr := ip + ":" + g.sharePort()
+		addr := ip + ":" + port
 		g.setStatus("正在挂载 " + addr + "…")
-		res, err := core.MountRemote(addr, core.DefaultSecret, g.mountDrive(), g.logf)
+		res, err := core.MountRemote(addr, core.DefaultSecret, drive, g.logf)
 		if err != nil {
 			g.logf("[挂载] ✘ %v", err)
 			g.setStatus("挂载失败: " + err.Error())
@@ -1282,6 +1378,7 @@ func (g *fyneGUI) onUnmount() {
 	g.mu.Lock()
 	if g.busy {
 		g.mu.Unlock()
+		g.setStatus("当前任务尚未完成，请稍后重试")
 		return
 	}
 	g.busy = true
@@ -1295,7 +1392,9 @@ func (g *fyneGUI) onUnmount() {
 			g.ui(func() { g.mountBtn.Enable(); g.unmountBtn.Enable() })
 			g.syncMountBtns()
 		}()
-		res, err := core.UnmountRemote(g.mountDrive(), g.logf)
+		var drive string
+		fyne.DoAndWait(func() { drive = g.mountDrive() })
+		res, err := core.UnmountRemote(drive, g.logf)
 		if err != nil {
 			g.logf("[卸载] ✘ %v", err)
 			g.setStatus("卸载失败: " + err.Error())

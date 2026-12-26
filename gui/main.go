@@ -137,18 +137,21 @@ type etfGUI struct {
 	exiting       bool
 	trayHintShown bool
 
-	mu        sync.Mutex
-	netMu     sync.Mutex // 串行化 ensureNet（组网+启接收），避免多入口并发重复组网/重复监听
-	busy      bool
-	scanning  bool
-	peers     []core.PeerInfo
-	receiver  *core.ReceiveListener
-	localVIP  string
-	code      string        // 连接码快照：输入框变化时在 UI 线程更新，供后台线程安全读取
-	netName   string        // 当前已组网所用的连接码（用于判断改码后是否需要重新组网）
-	cfgReady  bool          // 控件全部创建完成（此前不把改动写回配置，避免清空未赋值字段）
-	pollDone  chan struct{} // 关闭即停止设备自动刷新轮询
-	pollStart bool          // 防止重复启动轮询协程
+	mu            sync.Mutex
+	netMu         sync.Mutex // 串行化 ensureNet（组网+启接收），避免多入口并发重复组网/重复监听
+	busy          bool
+	scanning      bool
+	peers         []core.PeerInfo
+	receiver      *core.ReceiveListener
+	netEpoch      uint64
+	resumeNetwork string
+	scanEpoch     uint64
+	localVIP      string
+	code          string        // 连接码快照：输入框变化时在 UI 线程更新，供后台线程安全读取
+	netName       string        // 当前已组网所用的连接码（用于判断改码后是否需要重新组网）
+	cfgReady      bool          // 控件全部创建完成（此前不把改动写回配置，避免清空未赋值字段）
+	pollDone      chan struct{} // 关闭即停止设备自动刷新轮询
+	pollStart     bool          // 防止重复启动轮询协程
 }
 
 // codeText: 当前连接码快照。
@@ -185,6 +188,12 @@ func (g *etfGUI) onCodeChanged() {
 // 不属于任何 goroutine 的 defer recover 覆盖范围——一旦回调里 panic（例如
 // TableModel.PublishRowsReset、控件未就绪时的 nil 指针），会直接带崩整个进程，
 // 且 windowsgui 编译下堆栈无处输出，表现为「静默退出、查不到原因」。
+// waitUI 只供后台任务读取控件，Walk 的 Synchronize 仅投递回调。
+func (g *etfGUI) waitUI(fn func()) {
+	done := make(chan struct{})
+	g.uiSync(func() { defer close(done); fn() })
+	<-done
+}
 func (g *etfGUI) uiSync(fn func()) {
 	g.mw.Synchronize(func() {
 		defer core.RecoverPanic("uiSync")
@@ -504,7 +513,14 @@ func main() {
 			// 排在它后面会让共享迟迟不生效，对方挂载一路报"找不到网络路径"。
 			if cfg.ShareOn && cfg.ShareDir != "" {
 				g.logf("[共享] 检测到共享开关开启，自动恢复…")
-				g.uiSync(func() { g.onShareToggle() })
+				g.uiSync(func() {
+					g.mu.Lock()
+					ready := g.netName == cfg.Name && g.shareSrv == nil
+					g.mu.Unlock()
+					if g.shareOn && ready {
+						g.onShareToggle()
+					}
+				})
 			} else {
 				g.logf("[共享] 未自动恢复 share_on=%v share_dir=%q", cfg.ShareOn, cfg.ShareDir)
 			}
@@ -582,24 +598,39 @@ func (g *etfGUI) ensureNet(name, secret string) error {
 		g.logf("[网络] 连接码已变更（%s → %s），重新组网…", prev, name)
 		// 共享与剪贴板同步都绑在旧网络的虚拟 IP 上，必须先停掉
 		g.stopShare()
-		g.shareOn = false
-		g.uiSync(func() { g.shareBtn.SetText("开始共享（把本机目录发布给远端）") })
-		g.stopClipSync()
+		g.waitUI(func() {
+			g.shareOn = false
+			g.shareBtn.SetText("开始共享（把本机目录发布给远端）")
+			g.stopClipSync()
+			saveCfg(g.currentCfg())
+		})
 		g.stopPolling()
 		g.mu.Lock()
+		old := g.receiver
+		g.receiver = nil
+		g.localVIP = ""
+		g.netName = ""
+		g.netEpoch++
 		g.peers = nil
 		g.mu.Unlock()
+		if old != nil {
+			old.Stop()
+		}
+		g.syncConnectBtn()
 	}
 	vip, err := core.EnsureNetwork(name, secret, nil, 3, "", func(s string) { g.logf("%s", s) })
 	if err != nil {
 		return err
 	}
 	g.mu.Lock()
+	g.netEpoch++
 	g.localVIP = vip
 	g.netName = name
 	g.mu.Unlock()
 
-	rl, err := core.StartReceiver(defaultPort, g.recvDir(), func(msg string) {
+	var recvDir string
+	g.waitUI(func() { recvDir = g.recvDir() })
+	rl, err := core.StartReceiver(defaultPort, recvDir, func(msg string) {
 		g.logf("%s", msg)
 		// 单个文件落盘完成（"[接收] 名字（大小）← 路径"）：缩在托盘时弹气泡提示
 		if strings.HasPrefix(msg, "[接收] ") && strings.Contains(msg, "←") {
@@ -612,7 +643,7 @@ func (g *etfGUI) ensureNet(name, secret string) error {
 	g.mu.Lock()
 	g.receiver = rl
 	g.mu.Unlock()
-	g.logf("[网络] 已连接，本机地址: %s（接收目录: %s）", vip, g.recvDir())
+	g.logf("[网络] 已连接，本机地址: %s（接收目录: %s）", vip, recvDir)
 	g.syncConnectBtn()
 	return nil
 }
@@ -659,6 +690,7 @@ func (g *etfGUI) onDisconnect() {
 	g.mu.Lock()
 	if g.busy {
 		g.mu.Unlock()
+		g.setStatus("当前任务尚未完成，请稍后重试")
 		return
 	}
 	g.busy = true
@@ -672,8 +704,12 @@ func (g *etfGUI) onDisconnect() {
 			g.mu.Unlock()
 		}()
 
+		g.netMu.Lock()
+		defer g.netMu.Unlock()
 		g.mu.Lock()
 		rl := g.receiver
+		g.netEpoch++
+		g.resumeNetwork = g.netName
 		g.receiver = nil
 		g.localVIP = ""
 		g.netName = ""
@@ -681,7 +717,8 @@ func (g *etfGUI) onDisconnect() {
 		g.mu.Unlock()
 
 		g.stopPolling()
-		g.stopClipSync() // 断开网络时停止剪贴板同步（开关勾选状态保留，重连后自动恢复）
+		g.stopShare()
+		g.waitUI(func() { g.shareBtn.SetText("开始共享（把本机目录发布给远端）"); g.stopClipSync() }) // 断开网络时停止剪贴板同步（开关勾选状态保留，重连后自动恢复）
 
 		if rl != nil {
 			rl.Stop()
@@ -705,17 +742,22 @@ func (g *etfGUI) onDisconnect() {
 // 点共享/挂载/发送全部提示「程序正忙」。独立 scanning 标志只防止并发扫描。
 func (g *etfGUI) refreshPeersAsync() {
 	g.mu.Lock()
-	if g.scanning {
+	if g.scanning && g.scanEpoch == g.netEpoch {
 		g.mu.Unlock()
+		g.setStatus("正在扫描设备，请稍候…")
 		return
 	}
+	epoch := g.netEpoch
+	g.scanEpoch = epoch
 	g.scanning = true
 	g.mu.Unlock()
 	go func() {
 		defer core.RecoverPanic("refreshPeersAsync")
 		defer func() {
 			g.mu.Lock()
-			g.scanning = false
+			if epoch == g.scanEpoch {
+				g.scanning = false
+			}
 			g.mu.Unlock()
 		}()
 		g.refreshPeers()
@@ -725,6 +767,7 @@ func (g *etfGUI) refreshPeersAsync() {
 // refreshPeers: 自动发现网段内的可发送节点，填入下拉框
 func (g *etfGUI) refreshPeers() {
 	g.mu.Lock()
+	epoch := g.netEpoch
 	vip := g.localVIP
 	g.mu.Unlock()
 	if vip == "" {
@@ -735,6 +778,10 @@ func (g *etfGUI) refreshPeers() {
 	peers := core.DiscoverPeers(vip+"/24", vip, defaultPort, func(s string) { g.logf("%s", s) })
 
 	g.mu.Lock()
+	if g.localVIP != vip || g.netEpoch != epoch {
+		g.mu.Unlock()
+		return
+	}
 	g.peers = peers
 	g.mu.Unlock()
 
@@ -757,8 +804,8 @@ func (g *etfGUI) refreshPeers() {
 			clearCombo(g.peerCB)
 			clearCombo(g.mountCB)
 		})
-		g.setStatus("未发现设备：确认对方已连接网络（点「连接」）")
-		g.logf("[发现] 未发现设备。对方需连接同一连接码的网络")
+		g.setStatus("未发现设备，请核对双方连接码、虚拟网段和接收端口 9321")
+		g.logf("[发现] 未发现设备。仅扫描本机 %s 所在的 /24 网段，请核对双方连接码、虚拟地址及 9321 监听", vip)
 	} else if len(peers) == 1 {
 		// 只有一台设备：直接选中，不用手动挑
 		sel := items[0]
@@ -810,7 +857,7 @@ func displayOf(p core.PeerInfo) string {
 // 让后来上线的设备不用手动点「刷新」就自动出现在列表里。
 func (g *etfGUI) startPolling() {
 	g.mu.Lock()
-	if g.pollStart {
+	if g.pollStart || g.localVIP == "" {
 		g.mu.Unlock()
 		return
 	}
@@ -847,11 +894,13 @@ func (g *etfGUI) stopPolling() {
 // 变了也保留用户当前填写的目标（除非那台设备已下线）。
 func (g *etfGUI) pollOnce() {
 	g.mu.Lock()
-	if g.scanning {
+	if g.scanning && g.scanEpoch == g.netEpoch {
 		g.mu.Unlock()
 		return
 	}
 	g.scanning = true
+	g.scanEpoch = g.netEpoch
+	epoch := g.netEpoch
 	vip := g.localVIP
 	g.mu.Unlock()
 	if vip == "" {
@@ -870,7 +919,13 @@ func (g *etfGUI) pollOnce() {
 	peers := core.PollPeers(vip, defaultPort)
 
 	g.mu.Lock()
-	g.scanning = false
+	if g.scanEpoch == epoch {
+		g.scanning = false
+	}
+	if g.localVIP != vip || g.netEpoch != epoch {
+		g.mu.Unlock()
+		return
+	}
 	if !peersEqual(g.peers, peers) {
 		g.peers = peers
 	} else {
@@ -924,6 +979,8 @@ func peersEqual(a, b []core.PeerInfo) bool {
 
 // peerAddr: 从下拉框选中的显示文本解析出 IP:端口
 func (g *etfGUI) peerAddr(sel string) string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
 	for _, p := range g.peers {
 		if displayOf(p) == sel {
 			return core.NormalizeTo(p.IP + ":" + p.Port)
@@ -1002,7 +1059,8 @@ func (g *etfGUI) send(paths []string) {
 		}
 
 		// 解析目标：下拉选择优先；只有一个节点时自动选中
-		sel := g.peerCB.Text()
+		var sel string
+		g.waitUI(func() { sel = g.peerCB.Text() })
 		g.mu.Lock()
 		peers := g.peers
 		g.mu.Unlock()
@@ -1016,7 +1074,7 @@ func (g *etfGUI) send(paths []string) {
 			g.logf("[发送] 未选择目标设备，已取消")
 			return
 		}
-		saveCfg(g.currentCfg())
+		g.uiSync(func() { saveCfg(g.currentCfg()) })
 
 		g.setStatus("发送中…")
 		start := time.Now()
@@ -1094,6 +1152,31 @@ func (g *etfGUI) onBrowseDir() {
 }
 
 // onConnectOnly: 连接网络 + 自动发现节点
+func (g *etfGUI) resumeServices() {
+	g.uiSync(func() {
+		g.mu.Lock()
+		if g.localVIP == "" || g.resumeNetwork == "" {
+			g.mu.Unlock()
+			return
+		}
+		same := g.resumeNetwork == g.netName
+		g.resumeNetwork = ""
+		active := g.shareSrv != nil
+		g.mu.Unlock()
+		if !same {
+			g.shareOn = false
+			saveCfg(g.currentCfg())
+			return
+		}
+		if g.clipSyncCB.Checked() {
+			g.applyClipSync(true)
+		}
+		if g.shareOn && !active {
+			g.onShareToggle()
+		}
+	})
+}
+
 func (g *etfGUI) onConnectOnly() {
 	name, secret, ok := g.validateSoft()
 	if !ok {
@@ -1102,6 +1185,7 @@ func (g *etfGUI) onConnectOnly() {
 	g.mu.Lock()
 	if g.busy {
 		g.mu.Unlock()
+		g.setStatus("当前任务尚未完成，请稍后重试")
 		return
 	}
 	g.busy = true
@@ -1113,6 +1197,7 @@ func (g *etfGUI) onConnectOnly() {
 			g.mu.Lock()
 			g.busy = false
 			g.mu.Unlock()
+			g.resumeServices()
 		}()
 		if err := g.ensureNet(name, secret); err != nil {
 			g.setStatus("连接失败: " + err.Error())
@@ -1129,6 +1214,7 @@ func (g *etfGUI) onRefresh() {
 	busy, vip := g.busy, g.localVIP
 	g.mu.Unlock()
 	if busy {
+		g.setStatus("当前任务尚未完成，请稍后重试")
 		return
 	}
 	if vip == "" {
@@ -1146,6 +1232,7 @@ func (g *etfGUI) onRefresh() {
 				g.mu.Lock()
 				g.busy = false
 				g.mu.Unlock()
+				g.resumeServices()
 			}()
 			if err := g.ensureNet(name, secret); err != nil {
 				g.setStatus("连接失败: " + err.Error())
@@ -1291,6 +1378,7 @@ func (g *etfGUI) onShareToggle() {
 	g.mu.Lock()
 	if g.busy {
 		g.mu.Unlock()
+		g.setStatus("当前任务尚未完成，请稍后重试")
 		return
 	}
 	g.busy = true
@@ -1313,23 +1401,27 @@ func (g *etfGUI) onShareToggle() {
 		vip := g.localVIP
 		g.mu.Unlock()
 
-		dir, port, ro := g.shareDir(), g.sharePort(), g.shareROCB.Checked()
+		var dir, port, drive string
+		var ro bool
+		g.waitUI(func() { dir, port, ro, drive = g.shareDir(), g.sharePort(), g.shareROCB.Checked(), g.mountDrive() })
 		srv, err := core.StartShare(vip, port, dir, secret, ro, g.logf)
 		if err != nil {
 			g.logf("[共享] 失败: %v", err)
 			g.setStatus("共享失败: " + err.Error())
 			return
 		}
-		g.mu.Lock()
-		g.shareSrv = srv
-		g.mu.Unlock()
-		g.shareOn = true
-		saveCfg(g.currentCfg())
-		g.persistShareCfg()
-		g.uiSync(func() { g.shareBtn.SetText("停止共享") })
+		g.waitUI(func() {
+			g.mu.Lock()
+			g.shareSrv = srv
+			g.mu.Unlock()
+			g.shareOn = true
+			g.shareLE.SetText(dir)
+			g.persistShareCfg()
+			g.shareBtn.SetText("停止共享")
+		})
 		g.setStatus(fmt.Sprintf("共享中: %s ← %s", dir, srv.Addr))
 		g.logf("[共享] 对方挂载: Windows → net use %s: %s /user:etf；macOS → Finder ⌘K 输入 %s",
-			g.mountDrive(), srv.Addr, srv.Addr)
+			drive, srv.Addr, srv.Addr)
 	}()
 }
 
@@ -1344,6 +1436,7 @@ func (g *etfGUI) onMount() {
 	hasPeers := len(g.peers) > 0
 	if g.busy {
 		g.mu.Unlock()
+		g.setStatus("当前任务尚未完成，请稍后重试")
 		return
 	}
 	g.busy = true
@@ -1366,17 +1459,17 @@ func (g *etfGUI) onMount() {
 		if !hasPeers {
 			g.refreshPeers() // 顺带把两个下拉都填好并自动选中第一台
 		}
-		var sel string
-		g.uiSync(func() { sel = g.mountCB.Text() })
+		var sel, port, drive string
+		g.waitUI(func() { sel, port, drive = g.mountCB.Text(), g.sharePort(), g.mountDrive() })
 		ip := g.peerIP(sel)
 		if ip == "" {
-			g.logf("[挂载] 未找到可挂载设备: sel=%q peers=%d", sel, len(g.peers))
+			g.logf("[挂载] 未找到可挂载设备: sel=%q", sel)
 			g.setStatus("未找到可挂载的设备，请确认对方已开启「开始共享」")
 			return
 		}
-		addr := ip + ":" + g.sharePort()
+		addr := ip + ":" + port
 		g.setStatus("正在挂载 " + addr + "…")
-		res, err := core.MountRemote(addr, secret, g.mountDrive(), g.logf)
+		res, err := core.MountRemote(addr, secret, drive, g.logf)
 		if err != nil {
 			g.logf("[挂载] ✘ %v", err)
 			g.setStatus("挂载失败: " + err.Error())
@@ -1392,10 +1485,10 @@ func (g *etfGUI) onMount() {
 			g.uiSync(func() { g.mountCapacity.SetText("容量未知") })
 			g.logf("[挂载] 容量查询失败: %v", capErr)
 		}
-		setDavNiceName(ip, g.sharePort(), g.logf)
+		setDavNiceName(ip, port, g.logf)
 		// 显示名是挂载成功后才写进 MountPoints2 的，MountRemote 内部那次
 		// SHCNE_DRIVEADD 早于它，必须再通知一次 Explorer 才会换上「etf 快传」。
-		core.RefreshMountedDrive(g.mountDrive())
+		core.RefreshMountedDrive(drive)
 		g.setStatus(res)
 		g.uiSync(func() { g.setMountBtns(true) })
 	}()
@@ -1422,9 +1515,19 @@ func setDavNiceName(ip, port string, logf func(string, ...any)) {
 
 // onUnmount: 卸载挂载的磁盘
 func (g *etfGUI) onUnmount() {
+	g.mu.Lock()
+	if g.busy {
+		g.mu.Unlock()
+		g.setStatus("当前任务尚未完成，请稍后再卸载")
+		return
+	}
+	g.busy = true
+	g.mu.Unlock()
+	drive := g.mountDrive()
 	go func() {
+		defer func() { g.mu.Lock(); g.busy = false; g.mu.Unlock() }()
 		defer core.RecoverPanic("onUnmount")
-		res, err := core.UnmountRemote(g.mountDrive(), g.logf)
+		res, err := core.UnmountRemote(drive, g.logf)
 		if err != nil {
 			g.logf("[卸载] ✘ %v", err)
 			g.setStatus("卸载失败: " + err.Error())

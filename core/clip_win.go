@@ -288,24 +288,28 @@ func writeClipPNG(pngBytes []byte) error {
 
 // readClipPNG: 优先读 PNG 格式，其次 DIB 转 PNG。
 func readClipPNG() ([]byte, bool) {
-	if !openClipboardRetry() {
-		return nil, false
+	// 仅在复制原始字节时占用系统剪贴板，解码和压缩期间允许其他程序复制。
+	readFormat := func(cf uint32) ([]byte, bool) {
+		if !win.IsClipboardFormatAvailable(cf) || !openClipboardRetry() {
+			return nil, false
+		}
+		defer win.CloseClipboard()
+		return clipLockedBytes(cf)
 	}
-	defer win.CloseClipboard()
-
 	pngFmt := registerClipFormat("PNG")
 	if pngFmt != 0 && win.IsClipboardFormatAvailable(pngFmt) {
-		if b, ok := clipLockedBytes(pngFmt); ok {
+		if b, ok := readFormat(pngFmt); ok {
 			if _, err := png.Decode(bytes.NewReader(b)); err == nil {
 				return b, true
 			}
 		}
 	}
 	for _, cf := range []uint32{win.CF_DIBV5, win.CF_DIB} {
-		if !win.IsClipboardFormatAvailable(cf) {
+		raw, ok := readFormat(cf)
+		if !ok {
 			continue
 		}
-		if img, ok := clipDIBToImage(cf); ok {
+		if img, ok := clipDIBToImage(raw); ok {
 			var buf bytes.Buffer
 			if png.Encode(&buf, img) == nil {
 				return buf.Bytes(), true
@@ -436,12 +440,8 @@ func parseDIB(raw []byte) (bgra []byte, w, h int, ok bool) {
 	return dibPixelsToBGRA(raw[pixOff:], bw, height, bpp, rMask, gMask, bMask, topDown)
 }
 
-// clipDIBToImage: 读取剪贴板 DIB 并转成 image.Image。
-func clipDIBToImage(cf uint32) (image.Image, bool) {
-	raw, ok := clipLockedBytes(cf)
-	if !ok {
-		return nil, false
-	}
+// clipDIBToImage 将已复制的 DIB 转成 image.Image。
+func clipDIBToImage(raw []byte) (image.Image, bool) {
 	bgra, bw, height, ok := parseDIB(raw)
 	if !ok {
 		return nil, false

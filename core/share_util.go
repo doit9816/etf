@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -85,13 +86,13 @@ func stringsMapDrive(drive string) string {
 // macOS 默认用 URL host（IP）作挂载点名，直接 rename 挂载点目录即可，
 // 实测 mount 表与 Finder 侧边栏都会跟随更新。失败不致命，只记日志。
 // 返回改名后的挂载点（失败时返回原名）。
-func renameWebDAVMount(name string, say func(string, ...any)) string {
+func renameWebDAVMount(old, name string, say func(string, ...any)) string {
 	logf := func(f string, a ...any) {
 		if say != nil {
 			say(f, a...)
 		}
 	}
-	old := findAliveWebdavMount()
+
 	if old == "" {
 		logf("[挂载] 未找到新挂载的 WebDAV 卷，跳过改名")
 		return ""
@@ -100,26 +101,9 @@ func renameWebDAVMount(name string, say func(string, ...any)) string {
 	if old == dst {
 		return dst
 	}
-	// 目标名已被上一次的 WebDAV 卷占用时，先卸载它再改名，
-	// 否则重复挂载会永远停在 IP 名
-	if _, err := os.Stat(dst); err == nil {
-		for _, mp := range findAllWebdavMounts() {
-			if mp == dst {
-				if out, e := runCmd("umount", dst); e != nil {
-					logf("[挂载] 旧同名卷卸载失败，跳过改名: %s", tailLine(out))
-					return old
-				}
-				logf("[挂载] 已卸载旧同名卷，准备改名")
-				break
-			}
-		}
-		if _, err := os.Stat(dst); err == nil {
-			// 卸载后 /Volumes 下常残留空目录，尝试清掉再改名
-			if e := os.Remove(dst); e != nil {
-				logf("[挂载] 目标名 %s 被占用且非空，跳过改名: %v", name, e)
-				return old
-			}
-		}
+	if _, err := os.Lstat(dst); !os.IsNotExist(err) {
+		logf("[挂载] 同名目录已存在，保留原挂载名")
+		return old
 	}
 	if err := os.Rename(old, dst); err != nil {
 		// os.Rename 改 /Volumes 挂载点受 TCC「完全磁盘访问权限」限制，
@@ -221,9 +205,31 @@ func webdavMountAlive(mp string) bool {
 	return err == nil || errors.Is(err, io.EOF)
 }
 
-// findAliveWebdavMount: 返回第一个真实存在的 WebDAV 挂载点
-func findAliveWebdavMount() string {
-	for _, mp := range findAllWebdavMounts() {
+// 每个 Windows 盘符或 Mac 上最后一次 ETF 挂载只保存目标，不保存凭据。
+func mountRecord(key string) string {
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(dir, "etf", "mount-"+filepath.Base(key))
+}
+func rememberMount(key, target string) error {
+	if target == "" {
+		return errors.New("未能确认挂载目标")
+	}
+	p := mountRecord(key)
+	if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
+		return err
+	}
+	return os.WriteFile(p, []byte(target), 0600)
+}
+func recordedMount(key string) string { b, _ := os.ReadFile(mountRecord(key)); return string(b) }
+func ownsDrive(drive string) bool {
+	target := mappingTarget(drive + ":")
+	return target != "" && strings.EqualFold(target, recordedMount(drive))
+}
+func findAliveWebdavMount(host string) string {
+	for _, mp := range findAllWebdavMounts(host) {
 		if webdavMountAlive(mp) {
 			return mp
 		}
@@ -231,43 +237,11 @@ func findAliveWebdavMount() string {
 	return ""
 }
 
-// cleanStaleWebdavMounts: 清理 mount 表里已失效的 WebDAV 僵尸挂载。
-// 不清理的话，重复点挂载会一直被「检测到已挂载」挡住。
-func cleanStaleWebdavMounts(say func(string, ...any)) {
-	logf := func(f string, a ...any) {
-		if say != nil {
-			say(f, a...)
-		}
-	}
-	for _, mp := range findAllWebdavMounts() {
-		if webdavMountAlive(mp) {
-			continue
-		}
-		done := false
-		if out, err := runCmdTimeout(8*time.Second, "diskutil", "unmount", "force", mp); err == nil {
-			done = true
-			_ = out
-		} else if out2, err2 := runCmdTimeout(8*time.Second, "umount", "-f", mp); err2 == nil {
-			done = true
-			_ = out2
-		}
-		// /Volumes 下残留的空目录也一并清掉，避免下次挂载到同名点失败
-		if st, err := os.Lstat(mp); err == nil && st.IsDir() {
-			_ = os.Remove(mp)
-		}
-		if done {
-			logf("[挂载] 已清理失效的旧挂载记录 %s", mp)
-		} else {
-			logf("[挂载] 失效挂载 %s 清理失败（继续尝试挂载）", mp)
-		}
-	}
-}
-
 // waitWebdavMount: 等待新挂载卷出现并可用（NetFS 挂载是异步的）
-func waitWebdavMount(timeout time.Duration) string {
+func waitWebdavMount(host string, timeout time.Duration) string {
 	deadline := time.Now().Add(timeout)
 	for {
-		if mp := findAliveWebdavMount(); mp != "" {
+		if mp := findAliveWebdavMount(host); mp != "" {
 			return mp
 		}
 		if time.Now().After(deadline) {
@@ -277,17 +251,10 @@ func waitWebdavMount(timeout time.Duration) string {
 	}
 }
 
-// findWebdavMount: 查找本机第一个 WebDAV 挂载点（darwin 卸载用）
-func findWebdavMount() (string, error) {
-	all := findAllWebdavMounts()
-	if len(all) > 0 {
-		return all[0], nil
+func findAllWebdavMounts(host string) []string {
+	if host == "" {
+		return nil
 	}
-	return "", nil
-}
-
-// findAllWebdavMounts: 列出本机所有 WebDAV 挂载点（darwin）
-func findAllWebdavMounts() []string {
 	out, err := runCmd("mount")
 	if err != nil {
 		return nil
@@ -297,6 +264,10 @@ func findAllWebdavMounts() []string {
 		if strings.Contains(line, "webdavfs") || strings.Contains(line, "(webdav,") {
 			// 格式: http://host:port/ on /Volumes/xxx (webdavfs)
 			if i := strings.Index(line, " on "); i >= 0 {
+				u, e := url.Parse(strings.TrimSpace(line[:i]))
+				if e != nil || u.Scheme != "http" || !strings.EqualFold(u.Host, host) || (u.Path != "" && u.Path != "/") {
+					continue
+				}
 				rest := line[i+4:]
 				if j := strings.Index(rest, " ("); j >= 0 {
 					res = append(res, rest[:j])

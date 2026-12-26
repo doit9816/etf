@@ -121,6 +121,18 @@ func NewWindowsClipSync(peers func() []PeerInfo, logf func(string)) *ClipSync {
 	startClipWorker()
 	cs := NewClipSync("", ClipboardRead, ClipboardWrite, peers, logf)
 	cs.sequence = clipSequence
+	cs.confirmEmpty = func() bool {
+		empty := false
+		return runClipboard(func() {
+			if !openClipboardRetry() {
+				return
+			}
+			defer win.CloseClipboard()
+			n, _, _ := u32.NewProc("CountClipboardFormats").Call()
+			owner, _, _ := u32.NewProc("GetClipboardOwner").Call()
+			empty = n == 0 && owner == uintptr(clipWorker.hwnd)
+		}) && empty
+	}
 	if clipWorker.listening {
 		cs.changed = clipWorker.changed
 		cs.say("[剪贴板] 已启用 Windows 变更通知")

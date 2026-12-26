@@ -13,6 +13,13 @@ import (
 	"time"
 )
 
+func init() {
+	platformClipboardEmpty = func() bool {
+		out, err := exec.Command("osascript", "-e", "count of (clipboard info)").Output()
+		return err == nil && strings.TrimSpace(string(out)) == "0"
+	}
+}
+
 // ClipboardRead: 读本机剪贴板，图片优先，其次文本。
 func ClipboardRead() ClipReadResult {
 	// 图片优先

@@ -20,6 +20,10 @@ import (
 	"time"
 )
 
+const maxHeader = 32 << 20
+
+var largeHeaders = make(chan struct{}, 2)
+
 const magic = "ETF1"
 
 type fileInfo struct {
@@ -36,10 +40,11 @@ type header struct {
 // clipData: 剪贴板同步负载。Kind: "text" | "image"；Data 为文本 UTF-8 或 PNG 字节；
 // From 为本机指纹，接收端据此抑制回环广播；Seq 为递增序号，用于识别同一份内容。
 type clipData struct {
-	Kind string `json:"kind"`
-	Data []byte `json:"data"`
-	From string `json:"from"`
-	Seq  int64  `json:"seq"`
+	Kind    string `json:"kind"`
+	Data    []byte `json:"data"`
+	From    string `json:"from"`
+	Session int64  `json:"session,omitempty"`
+	Seq     int64  `json:"seq"`
 }
 
 // SendProgress: 发送进度回调数据（DoneFile=true 表示该文件传完）
@@ -96,6 +101,9 @@ func SendFiles(addr string, paths []string, cb func(SendProgress)) error {
 	defer conn.Close()
 
 	hb, _ := json.Marshal(header{Op: "send", Files: files})
+	if len(hb) > maxHeader {
+		return fmt.Errorf("文件列表过大，请分批发送")
+	}
 	w := bufio.NewWriterSize(conn, 1<<20)
 	w.WriteString(magic)
 	binary.Write(w, binary.BigEndian, uint32(len(hb)))
@@ -506,6 +514,7 @@ func handleConn(conn net.Conn, outDir string, say func(string, ...any)) {
 	defer RecoverPanic("handleConn")
 	defer conn.Close()
 	remote := conn.RemoteAddr().String()
+	conn.SetReadDeadline(time.Now().Add(30 * time.Second))
 	br := bufio.NewReader(conn)
 
 	m := make([]byte, 4)
@@ -516,10 +525,22 @@ func handleConn(conn net.Conn, outDir string, say func(string, ...any)) {
 	if err := binary.Read(br, binary.BigEndian, &hlen); err != nil {
 		return
 	}
+	if hlen == 0 || hlen > maxHeader {
+		return
+	}
+	if hlen > 1<<20 {
+		select {
+		case largeHeaders <- struct{}{}:
+			defer func() { <-largeHeaders }()
+		default:
+			return
+		}
+	}
 	hb := make([]byte, hlen)
 	if _, err := io.ReadFull(br, hb); err != nil {
 		return
 	}
+	conn.SetReadDeadline(time.Time{})
 	var h header
 	if err := json.Unmarshal(hb, &h); err != nil {
 		return

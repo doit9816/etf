@@ -1,6 +1,6 @@
 //go:build windows
 
-// core/unmount_windows.go - Windows 网络盘强制卸载
+// core/unmount_windows.go - Windows 网络盘卸载
 package core
 
 import (
@@ -20,12 +20,8 @@ const (
 	wnetNotConnected = 2250 // ERROR_NOT_CONNECTED：本来就没挂载，幂等视为成功
 )
 
-// forceUnmountDrive 用 WNetCancelConnection2W 强制断开网络驱动器映射。
-// 关键点：fForce=TRUE 会关闭占用该盘符的打开文件与资源管理器句柄——
-// 这正是 `net use X: /delete /y` 在盘符被占用时返回 access denied(5)
-// 却不打印任何文本（exit status 5:）的根因。
-// name 形如 "Z:"。已断开 / 未连接均视为成功（幂等）。
-func forceUnmountDrive(name string) error {
+// 不强制关闭其他程序正在使用的文件。
+func unmountDrive(name string) error {
 	p, err := syscall.UTF16PtrFromString(name)
 	if err != nil {
 		return err
@@ -36,11 +32,11 @@ func forceUnmountDrive(name string) error {
 		return fmt.Errorf("mpr.dll WNetCancelConnection2W 不可用: %v", err)
 	}
 	// DWORD WNetCancelConnection2W(LPCWSTR lpName, DWORD dwFlags, BOOL fForce)
-	// dwFlags=0（不更新持久连接记录），fForce=1（强制关闭已打开的文件）
+	// dwFlags=0（不更新持久连接记录），fForce=0（保留已打开的文件）
 	r, _, _ := procWNetCancelConnection2W.Call(
 		uintptr(unsafe.Pointer(p)),
 		uintptr(0),
-		uintptr(1),
+		uintptr(0),
 	)
 	rc := uint32(r)
 	if rc == wnetOK || rc == wnetNotConnected {
@@ -49,16 +45,13 @@ func forceUnmountDrive(name string) error {
 	return fmt.Errorf("WNetCancelConnection2W 错误码 %d (%w)", rc, syscall.Errno(rc))
 }
 
-// hadMapping: 该盘符当前是否存在网络映射。
-// 用于决定挂载前是否需要强制清理并提示用户（避免无谓的句柄关闭与日志噪音）。
-// 本地盘/未映射时 WNetGetConnectionW 返回 ERROR_NOT_CONNECTED 等非 0 值。
-func hadMapping(name string) bool {
+func mappingTarget(name string) string {
 	p, err := syscall.UTF16PtrFromString(name)
 	if err != nil {
-		return false
+		return ""
 	}
 	if err := procWNetGetConnectionW.Find(); err != nil {
-		return false
+		return ""
 	}
 	buf := make([]uint16, 1024)
 	n := uint32(len(buf))
@@ -68,5 +61,8 @@ func hadMapping(name string) bool {
 		uintptr(unsafe.Pointer(&buf[0])),
 		uintptr(unsafe.Pointer(&n)),
 	)
-	return uint32(r) == wnetOK
+	if uint32(r) != wnetOK {
+		return ""
+	}
+	return syscall.UTF16ToString(buf)
 }

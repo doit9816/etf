@@ -563,7 +563,7 @@ func main() {
 func (g *etfGUI) validate() (name, secret, target string, ok bool) {
 	name = g.codeText()
 	secret = core.DefaultSecret // 界面不再暴露秘钥，固定内置值
-	target = g.peerCB.Text()
+	target = safeComboText(g.peerCB)
 	if name == "" {
 		g.uiSync(func() { g.statusLB.SetText("请先填写连接码") })
 		return
@@ -728,8 +728,8 @@ func (g *etfGUI) onDisconnect() {
 		g.uiSync(func() {
 			clearCombo(g.peerCB)
 			clearCombo(g.mountCB)
-			g.peerCB.SetModel(nil)
-			g.mountCB.SetModel(nil)
+			g.peerCB.SetModel([]string{})
+			g.mountCB.SetModel([]string{})
 		})
 		g.setStatus("已断开网络，可重新连接")
 		g.logf("[网络] 已手动断开")
@@ -913,7 +913,7 @@ func (g *etfGUI) pollOnce() {
 	// 注意：Synchronize 是异步投递，要拿 UI 线程里的值必须经 channel 阻塞等待，
 	// 否则读到的永远是零值（同 syncMountBtns 的修法）
 	selCh := make(chan string, 1)
-	g.uiSync(func() { selCh <- g.peerCB.Text() })
+	g.uiSync(func() { selCh <- safeComboText(g.peerCB) })
 	prevSel := <-selCh
 
 	peers := core.PollPeers(vip, defaultPort)
@@ -1060,7 +1060,7 @@ func (g *etfGUI) send(paths []string) {
 
 		// 解析目标：下拉选择优先；只有一个节点时自动选中
 		var sel string
-		g.waitUI(func() { sel = g.peerCB.Text() })
+		g.waitUI(func() { sel = safeComboText(g.peerCB) })
 		g.mu.Lock()
 		peers := g.peers
 		g.mu.Unlock()
@@ -1296,6 +1296,20 @@ func (g *etfGUI) syncMountBtns() {
 	}()
 }
 
+// Walk 在窗口句柄失效时可能在读取文本的内部缓冲区时 panic。
+// 此函数仅在 UI 线程调用，失败时返回空文本。
+func safeComboText(cb *walk.ComboBox) (value string) {
+	if cb == nil {
+		return ""
+	}
+	defer func() {
+		if recover() != nil {
+			value = ""
+		}
+	}()
+	return cb.Text()
+}
+
 // currentCfg: 汇总界面上所有配置项，避免各处只写局部字段而覆盖丢失其他项
 func (g *etfGUI) currentCfg() guiConfig {
 	c := guiConfig{Secret: core.DefaultSecret}
@@ -1305,7 +1319,7 @@ func (g *etfGUI) currentCfg() guiConfig {
 		c.SaveDir = g.recvDir()
 	}
 	if g.peerCB != nil {
-		c.Target = g.peerCB.Text()
+		c.Target = safeComboText(g.peerCB)
 	}
 	if g.shareLE != nil {
 		c.ShareDir = g.shareLE.Text()
@@ -1317,7 +1331,7 @@ func (g *etfGUI) currentCfg() guiConfig {
 		c.ShareRO = g.shareROCB.Checked()
 	}
 	if g.mountCB != nil {
-		c.MountTarget = g.mountCB.Text()
+		c.MountTarget = safeComboText(g.mountCB)
 	}
 	if g.mountDriveLE != nil {
 		c.MountDrive = g.mountDrive()
@@ -1460,7 +1474,7 @@ func (g *etfGUI) onMount() {
 			g.refreshPeers() // 顺带把两个下拉都填好并自动选中第一台
 		}
 		var sel, port, drive string
-		g.waitUI(func() { sel, port, drive = g.mountCB.Text(), g.sharePort(), g.mountDrive() })
+		g.waitUI(func() { sel, port, drive = safeComboText(g.mountCB), g.sharePort(), g.mountDrive() })
 		ip := g.peerIP(sel)
 		if ip == "" {
 			g.logf("[挂载] 未找到可挂载设备: sel=%q", sel)

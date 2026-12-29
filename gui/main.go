@@ -105,6 +105,9 @@ type etfGUI struct {
 	shareROCB     *walk.CheckBox
 	shareBtn      *walk.PushButton
 	mountCB       *walk.ComboBox
+	mountedList   *walk.ComboBox
+	driveGen      uint64
+	driveCaps     map[string]string
 	mountCapacity *walk.Label
 	mountDriveLE  *walk.LineEdit
 	mountBtn      *walk.PushButton
@@ -112,8 +115,9 @@ type etfGUI struct {
 	shareSrv      *core.ShareServer
 
 	// 剪贴板同步
-	clipSyncCB *walk.CheckBox
-	clipSync   *core.ClipSync
+	clipFilesCB *walk.CheckBox
+	clipSyncCB  *walk.CheckBox
+	clipSync    *core.ClipSync
 
 	// 截屏贴图
 	sm           *shotMgr
@@ -310,135 +314,10 @@ func main() {
 					},
 				},
 			},
-			// 两个功能分 Tab 页
+			// 功能页面分别由独立的构建函数组合。
 			TabWidget{
 				AssignTo: &g.tabs,
-				Pages: []TabPage{
-					{
-						Title: "文件互传",
-						Content: Composite{
-							Layout: VBox{Margins: Margins{Left: 8, Top: 10, Right: 8, Bottom: 8}, Spacing: 10},
-							Children: []Widget{
-								Composite{
-									Layout: Grid{Columns: 2, Spacing: 8, Margins: Margins{Left: 0, Right: 0}},
-									Children: []Widget{
-										Label{Text: "接收目录:"},
-										Composite{
-											Layout: HBox{Margins: Margins{}, Spacing: 6},
-											Children: []Widget{
-												LineEdit{AssignTo: &g.saveLE, CueBanner: "默认: 程序目录\\etf-downloads", Text: cfg.SaveDir},
-												PushButton{Text: "浏览…", OnClicked: g.onBrowseDir},
-											},
-										},
-										Label{Text: "发送给:"},
-										Composite{
-											Layout: HBox{Margins: Margins{}, Spacing: 6},
-											Children: []Widget{
-												ComboBox{AssignTo: &g.peerCB},
-												PushButton{Text: "刷新设备", OnClicked: g.onRefresh},
-											},
-										},
-									},
-								},
-								GroupBox{
-									Title:   "发送文件",
-									Layout:  VBox{Margins: Margins{Left: 10, Top: 10, Right: 10, Bottom: 10}, Spacing: 10},
-									MinSize: Size{Height: 200}, // 兜底高度；内部带弹簧，窗口拉高时它会吃掉全部剩余空间
-									Children: []Widget{
-										VSpacer{},
-										Label{
-											Text:      "⇩  把文件拖进本窗口任意位置，松手即发送 ⇩",
-											Font:      Font{PointSize: 13, Bold: true},
-											Alignment: AlignHCenterVCenter,
-										},
-										Label{
-											Text:      "（也可点击下方按钮选择文件）",
-											Alignment: AlignHCenterVCenter,
-										},
-										VSpacer{},
-										Composite{
-											Layout: HBox{Margins: Margins{}, Spacing: 8},
-											Children: []Widget{
-												PushButton{Text: "选择文件发送…", OnClicked: g.onBrowse},
-											},
-										},
-									},
-								},
-							},
-						},
-					},
-					{
-						Title: "磁盘共享",
-						Content: Composite{
-							Layout: VBox{Margins: Margins{Left: 8, Top: 10, Right: 8, Bottom: 8}, Spacing: 10},
-							Children: []Widget{
-								Composite{
-									Layout: Grid{Columns: 2, Spacing: 8, Margins: Margins{Left: 0, Right: 0}},
-									Children: []Widget{
-										Label{Text: "共享目录:"},
-										Composite{
-											Layout: HBox{Margins: Margins{}, Spacing: 6},
-											Children: []Widget{
-												LineEdit{AssignTo: &g.shareLE, CueBanner: "默认: 接收目录", Text: cfg.ShareDir},
-												PushButton{Text: "浏览…", OnClicked: g.onBrowseShareDir},
-											},
-										},
-										Label{Text: "设置:"},
-										Composite{
-											Layout: HBox{Margins: Margins{}, Spacing: 6},
-											Children: []Widget{
-												Label{Text: "端口"},
-												LineEdit{AssignTo: &g.sharePortLE, Text: cfg.SharePort, CueBanner: "9323", MinSize: Size{Width: 56}, MaxSize: Size{Width: 56}},
-												CheckBox{AssignTo: &g.shareROCB, Text: "只读（禁止远端写入）", Checked: cfg.ShareRO},
-											},
-										},
-									},
-								},
-								PushButton{AssignTo: &g.shareBtn, Text: "开始共享（把本机目录发布给远端）", OnClicked: g.onShareToggle},
-								Label{Text: "— 或挂载对方共享的目录为本机磁盘 —"},
-								Composite{
-									Layout: Grid{Columns: 2, Spacing: 8, Margins: Margins{Left: 0, Right: 0}},
-									Children: []Widget{
-										Label{Text: "挂载设备:"},
-										Composite{
-											Layout: HBox{Margins: Margins{}, Spacing: 6},
-											Children: []Widget{
-												ComboBox{AssignTo: &g.mountCB},
-												PushButton{Text: "刷新设备", OnClicked: g.onRefresh},
-											},
-										},
-										Label{Text: "远端容量:"},
-										Label{AssignTo: &g.mountCapacity, Text: "挂载后查询"},
-										Label{Text: "盘符:"},
-										Composite{
-											Layout: HBox{Margins: Margins{}, Spacing: 6},
-											Children: []Widget{
-												LineEdit{AssignTo: &g.mountDriveLE, CueBanner: "Z", Text: cfg.MountDrive, MinSize: Size{Width: 40}, MaxSize: Size{Width: 40}},
-												PushButton{AssignTo: &g.mountBtn, Text: "挂载", OnClicked: g.onMount},
-												PushButton{AssignTo: &g.unmountBtn, Text: "卸载", OnClicked: g.onUnmount},
-											},
-										},
-									},
-								},
-								VSpacer{},
-							},
-						},
-					},
-					{
-						Title: "剪贴板同步",
-						Content: Composite{
-							Layout: VBox{Margins: Margins{Left: 10, Top: 12, Right: 10, Bottom: 10}, Spacing: 12},
-							Children: []Widget{
-								CheckBox{AssignTo: &g.clipSyncCB, Text: "开启剪贴板同步（需先连接网络）", Checked: cfg.ClipSync, OnClicked: g.onClipSyncToggle},
-								Label{Text: "开启后：本机复制的文字或图片会自动发给所有在线设备；\n收到对方复制的内容会自动写入本机剪贴板，直接粘贴即可。"},
-								Label{Text: "提示：只同步文字和图片；剪贴板同步不会转发文件，也不会覆盖本机已复制且未变化的内容。"},
-								VSpacer{},
-							},
-						},
-					},
-					g.buildShotTab(cfg),
-					g.buildSettingsTab(cfg),
-				},
+				Pages:    []TabPage{g.buildTransferTab(cfg), g.buildShareTab(cfg), g.buildClipboardTab(cfg), g.buildShotTab(cfg), g.buildSettingsTab(cfg)},
 			},
 			Label{AssignTo: &g.statusLB, Text: "就绪。填好连接码 → 点「连接」→ 拖文件即发。"},
 			ProgressBar{AssignTo: &g.bar, MinValue: 0, MaxValue: 100, MinSize: Size{Height: 12}},
@@ -943,14 +822,20 @@ func (g *etfGUI) pollOnce() {
 	g.mu.Unlock()
 
 	g.uiSync(func() {
+		prevMount := safeComboText(g.mountCB)
 		g.peerCB.SetModel(items)
 		g.mountCB.SetModel(items)
+		clearCombo(g.mountCB)
+		for i, item := range items {
+			if item == prevMount || len(items) == 1 {
+				selectCombo(g.mountCB, i, item)
+			}
+		}
 		if prevSelValid {
 			g.peerCB.SetText(prevSel)
-			g.mountCB.SetText(prevSel)
+
 		} else {
 			clearCombo(g.peerCB)
-			clearCombo(g.mountCB)
 			if len(items) == 1 {
 				selectCombo(g.peerCB, 0, items[0])
 				selectCombo(g.mountCB, 0, items[0])
@@ -1272,28 +1157,50 @@ func (g *etfGUI) mountDrive() string {
 	return "Z"
 }
 
-// setMountBtns: 按挂载状态只显示一个按钮：已挂载→「卸载」，未挂载→「挂载」。
-// 需在 UI 线程调用（或包在 Synchronize 内）。
-func (g *etfGUI) setMountBtns(mounted bool) {
-	if g.mountBtn != nil {
-		g.mountBtn.SetVisible(!mounted)
+func (g *etfGUI) updateDriveSelection() {
+	if g.unmountBtn == nil || g.mountedList == nil {
+		return
 	}
-	if g.unmountBtn != nil {
-		g.unmountBtn.SetVisible(mounted)
+	row := safeComboText(g.mountedList)
+	g.unmountBtn.SetEnabled(len(row) > 1 && !strings.Contains(row, "仅查看"))
+	label := g.driveCaps[row]
+	if label == "" {
+		label = "容量未知"
 	}
+	if row == "" {
+		label = "暂无挂载"
+	}
+	g.mountCapacity.SetText(label)
 }
-
-// syncMountBtns: 后台检测盘符是否已挂载，再切到对应按钮。
-// 控件读取在 UI 线程完成；本方法自身可在任意线程调用，不阻塞调用方。
 func (g *etfGUI) syncMountBtns() {
-	driveCh := make(chan string, 1)
-	g.uiSync(func() { driveCh <- g.mountDrive() })
-	go func() {
-		defer core.RecoverPanic("syncMountBtns")
-		drive := <-driveCh
-		mounted := core.IsMounted(drive)
-		g.uiSync(func() { g.setMountBtns(mounted) })
-	}()
+	g.uiSync(func() {
+		g.driveGen++
+		gen := g.driveGen
+		go func() {
+			defer core.RecoverPanic("syncMountBtns")
+			rows, free := core.DesktopDrives()
+			g.uiSync(func() {
+				if gen != g.driveGen {
+					return
+				}
+				prev := safeComboText(g.mountedList)
+				g.mountedList.SetModel(rows)
+				idx := -1
+				for i, row := range rows {
+					if idx < 0 || row == prev {
+						idx = i
+					}
+				}
+				g.mountedList.SetCurrentIndex(idx)
+				g.mountDriveLE.SetText(free)
+				g.mountBtn.SetEnabled(free != "")
+				g.updateDriveSelection()
+			})
+			for _, row := range rows {
+				core.RefreshMountedDrive(row[:1])
+			}
+		}()
+	})
 }
 
 // Walk 在窗口句柄失效时可能在读取文本的内部缓冲区时 panic。
@@ -1475,6 +1382,11 @@ func (g *etfGUI) onMount() {
 		}
 		var sel, port, drive string
 		g.waitUI(func() { sel, port, drive = safeComboText(g.mountCB), g.sharePort(), g.mountDrive() })
+		drive = strings.ToUpper(strings.TrimSpace(drive))
+		if len(drive) != 1 || drive[0] < 'D' || drive[0] > 'Z' {
+			g.setStatus("请选择 D 到 Z 之间的空闲盘符")
+			return
+		}
 		ip := g.peerIP(sel)
 		if ip == "" {
 			g.logf("[挂载] 未找到可挂载设备: sel=%q", sel)
@@ -1493,7 +1405,12 @@ func (g *etfGUI) onMount() {
 		cap, capErr := core.RemoteShareCapacity(addr, secret)
 		if capErr == nil {
 			label := fmt.Sprintf("可用 %s / 总计 %s", core.Human(int64(cap.Available)), core.Human(int64(cap.Total)))
-			g.uiSync(func() { g.mountCapacity.SetText(label) })
+			g.uiSync(func() {
+				if g.driveCaps == nil {
+					g.driveCaps = map[string]string{}
+				}
+				g.driveCaps[strings.ToUpper(drive)+":  "+addr] = label
+			})
 			g.logf("[挂载] %s", label)
 		} else {
 			g.uiSync(func() { g.mountCapacity.SetText("容量未知") })
@@ -1504,7 +1421,7 @@ func (g *etfGUI) onMount() {
 		// SHCNE_DRIVEADD 早于它，必须再通知一次 Explorer 才会换上「etf 快传」。
 		core.RefreshMountedDrive(drive)
 		g.setStatus(res)
-		g.uiSync(func() { g.setMountBtns(true) })
+		g.syncMountBtns()
 	}()
 }
 
@@ -1520,15 +1437,19 @@ func setDavNiceName(ip, port string, logf func(string, ...any)) {
 		return
 	}
 	defer k.Close()
-	k.SetStringValue("_LabelFromReg", "etf 快传")
+	k.SetStringValue("_LabelFromReg", "etf 快传 "+ip+"："+port)
 	if exe, err := os.Executable(); err == nil {
 		k.SetStringValue("_IconFromReg", exe+",0")
 	}
-	logf("[挂载] 盘符显示名已设为「etf 快传」")
+	logf("[挂载] 盘符显示名已设为「etf 快传 %s：%s」", ip, port)
 }
 
 // onUnmount: 卸载挂载的磁盘
 func (g *etfGUI) onUnmount() {
+	row := safeComboText(g.mountedList)
+	if len(row) < 2 || strings.Contains(row, "仅查看") {
+		return
+	}
 	g.mu.Lock()
 	if g.busy {
 		g.mu.Unlock()
@@ -1537,7 +1458,7 @@ func (g *etfGUI) onUnmount() {
 	}
 	g.busy = true
 	g.mu.Unlock()
-	drive := g.mountDrive()
+	drive := row[:1]
 	go func() {
 		defer func() { g.mu.Lock(); g.busy = false; g.mu.Unlock() }()
 		defer core.RecoverPanic("onUnmount")
@@ -1549,6 +1470,7 @@ func (g *etfGUI) onUnmount() {
 		}
 		g.logf("[卸载] %s", res)
 		g.setStatus(res)
-		g.uiSync(func() { g.setMountBtns(false); g.mountCapacity.SetText("挂载后查询") })
+		g.uiSync(func() { delete(g.driveCaps, row) })
+		g.syncMountBtns()
 	}()
 }

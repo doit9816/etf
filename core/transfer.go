@@ -552,6 +552,14 @@ func handleConn(conn net.Conn, outDir string, say func(string, ...any)) {
 		return
 	}
 
+	if h.Op == "clip-files-v2" {
+		if cs := gClipSync.Load(); cs != nil {
+			if e := cs.receiveFilesClip(conn, br, h.Files); e != nil {
+				cs.say("[剪贴板] 文件接收失败：" + e.Error())
+			}
+		}
+		return
+	}
 	if h.Op == "capacity" {
 		cap, err := GetDiskCapacity(outDir)
 		if err != nil {

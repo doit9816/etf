@@ -33,11 +33,14 @@ const (
 // 失败不影响挂载结果，静默忽略。
 func notifyDriveAdded(drive string) {
 	sendDriveAdd(drive)
+	notifyNetworkVolume(drive, true)
 	for _, d := range []time.Duration{400 * time.Millisecond, 1200 * time.Millisecond, 2500 * time.Millisecond} {
 		delay := d
 		go func() {
 			time.Sleep(delay)
-			sendDriveAdd(drive)
+			if ownsDrive(drive) {
+				sendDriveAdd(drive)
+			}
 		}()
 	}
 }
@@ -76,10 +79,15 @@ func notifyDriveChanged(drive string) {
 
 // RefreshMountedDrive: 供 GUI 在写完 MountPoints2 显示名/图标后调用，
 // 让 Explorer 立刻按新标签刷新，否则盘会一直显示成 DavWWWRoot。
-func RefreshMountedDrive(drive string) { notifyDriveChanged(drive) }
+func RefreshMountedDrive(drive string) {
+	drive = stringsMapDrive(drive)
+	notifyDriveChanged(drive)
+	notifyNetworkVolume(drive, true)
+}
 
 // notifyDriveRemoved: 卸载后同样通知，避免「此电脑」里留一个点不开的僵尸盘。
 func notifyDriveRemoved(drive string) {
+	notifyNetworkVolume(drive, false)
 	p, err := syscall.UTF16PtrFromString(drive + ":\\")
 	if err != nil {
 		return
@@ -93,4 +101,23 @@ func notifyDriveRemoved(drive string) {
 		uintptr(unsafe.Pointer(p)),
 		0,
 	)
+}
+
+// Explorer maintains a per-process drive list. Notify open folder windows of
+// network volume changes as well as sending the shell namespace event.
+func notifyNetworkVolume(drive string, added bool) {
+	if len(drive) != 1 || drive[0] < 'A' || drive[0] > 'Z' {
+		return
+	}
+	type volume struct {
+		Size, DeviceType, Reserved, Mask uint32
+		Flags                            uint16
+	}
+	v := volume{DeviceType: 2, Mask: 1 << (drive[0] - 'A'), Flags: 2}
+	v.Size = uint32(unsafe.Sizeof(v))
+	event := uintptr(0x8000)
+	if !added {
+		event = 0x8004
+	}
+	syscall.NewLazyDLL("user32.dll").NewProc("SendMessageTimeoutW").Call(0xffff, 0x219, event, uintptr(unsafe.Pointer(&v)), 2, 150, 0)
 }

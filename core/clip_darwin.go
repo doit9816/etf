@@ -5,6 +5,7 @@
 package core
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -22,6 +23,22 @@ func init() {
 
 // ClipboardRead: 读本机剪贴板，图片优先，其次文本。
 func ClipboardRead() ClipReadResult {
+	out, err := exec.Command("osascript", "-l", "JavaScript", "-e", `ObjC.import('AppKit')
+var pb=$.NSPasteboard.generalPasteboard
+var urls=pb.readObjectsForClassesOptions($.NSArray.arrayWithObject($.NSURL.class),$.NSDictionary.dictionaryWithObjectForKey($.NSNumber.numberWithBool(true),$.NSPasteboardURLReadingFileURLsOnlyKey))
+var paths=[]
+for(var i=0;i<urls.count;i++)paths.push(ObjC.unwrap(urls.objectAtIndex(i).path))
+JSON.stringify({paths:paths,revision:Number(pb.changeCount)})`).Output()
+	var v struct {
+		Paths    []string
+		Revision uint64
+	}
+	if err == nil && json.Unmarshal(out, &v) == nil && len(v.Paths) > 0 {
+		r := clipPaths(v.Paths)
+		r.Revision = v.Revision
+		return r
+	}
+
 	// 图片优先
 	if pngBytes, ok := readClipPNGMac(); ok {
 		return ClipReadResult{Kind: "image", Data: pngBytes, Ok: true}
@@ -38,6 +55,22 @@ func ClipboardRead() ClipReadResult {
 
 // ClipboardWrite: 写本机剪贴板。
 func ClipboardWrite(kind string, data []byte) error {
+	if kind == "files" {
+		paths, err := decodeClipPaths(data)
+		if err != nil {
+			return err
+		}
+		args := []string{"-l", "JavaScript", "-e", `ObjC.import('AppKit')
+function run(argv){
+var urls=$.NSMutableArray.alloc.init
+argv.forEach(function(p){urls.addObject($.NSURL.fileURLWithPath(p))})
+var pb=$.NSPasteboard.generalPasteboard
+pb.clearContents
+if(!pb.writeObjects(urls))throw Error("Finder pasteboard write failed")
+}`, "--"}
+		return exec.Command("osascript", append(args, paths...)...).Run()
+	}
+
 	if kind == "image" {
 		return writeClipPNGMac(data)
 	}

@@ -31,6 +31,7 @@ func (g *etfGUI) applyClipSync(on bool) {
 			g.clipPeers,
 			func(s string) { g.logf("%s", s) },
 		)
+		g.clipSync.EnableFiles(g.clipFilesCB.Checked())
 		g.clipSync.Start()
 	} else {
 		if g.clipSync != nil {

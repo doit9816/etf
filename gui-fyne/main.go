@@ -7,7 +7,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"image/color"
 	"net"
 	"os"
 	"os/exec"
@@ -20,10 +19,10 @@ import (
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/app"
-	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/driver/desktop"
+	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 
 	"etf/core"
@@ -31,7 +30,7 @@ import (
 
 const (
 	defaultPort  = "9321"
-	shareStartTx = "开始共享（把本机目录发布给远端）"
+	shareStartTx = "开始共享"
 )
 
 type guiConfig struct {
@@ -102,12 +101,14 @@ type fyneGUI struct {
 	shareROCB    *widget.Check
 	shareBtn     *widget.Button
 	mountSel     *widget.Select
+	mountedList  *widget.Select
 	mountDriveLE *widget.Entry
 	mountBtn     *widget.Button
 	unmountBtn   *widget.Button
 	shareSrv     *core.ShareServer
 
 	// 剪贴板同步
+	clipFilesCB *widget.Check
 	clipSyncCB  *widget.Check
 	clipSync    *core.ClipSync
 	clipUIReady bool // 界面初始化完成后才响应勾选回调
@@ -168,13 +169,28 @@ func (g *fyneGUI) logf(format string, a ...any) {
 	now := time.Now().Format("15:04:05")
 	g.ui(func() {
 		g.logTE.Text += fmt.Sprintf("[%s] %s\n", now, msg)
-		g.logTE.CursorRow = len(g.logTE.Text)
+		if strings.HasPrefix(msg, "[剪贴板]") && strings.Contains(msg, "文件") {
+			g.statusLB.SetText(msg)
+		}
+		if len(g.logTE.Text) > 64000 {
+			g.logTE.Text = g.logTE.Text[strings.Index(g.logTE.Text[32000:], "\n")+32001:]
+		}
+		g.logTE.CursorRow = strings.Count(g.logTE.Text, "\n")
 		g.logTE.Refresh()
 	})
 }
 
 func (g *fyneGUI) setStatus(s string) { g.ui(func() { g.statusLB.SetText(s) }) }
-func (g *fyneGUI) setBar(v float64)   { g.ui(func() { g.bar.SetValue(v) }) }
+func (g *fyneGUI) setBar(v float64) {
+	g.ui(func() {
+		g.bar.SetValue(v)
+		if v > 0 && v < 1 {
+			g.bar.Show()
+		} else {
+			g.bar.Hide()
+		}
+	})
+}
 func (g *fyneGUI) recvDir() string {
 	if d := strings.TrimSpace(g.saveLE.Text); d != "" {
 		return d
@@ -222,7 +238,7 @@ func main() {
 
 	a := app.New()
 	w := a.NewWindow("etf 快传 - 文件互传工具")
-	w.Resize(fyne.NewSize(620, 640))
+	w.Resize(fyne.NewSize(900, 640))
 	g.w = w
 	setupUpdateMenu(w, g)
 	g.sm = newShotMgr(g, cfg)
@@ -233,7 +249,7 @@ func main() {
 		g.syncMountBtns()
 	}()
 
-	g.statusLB = widget.NewLabel("就绪。填好连接码 → 点「连接」→ 拖文件即发。")
+	g.statusLB = widget.NewLabel("输入连接码，与另一台设备连接")
 	g.statusLB.Wrapping = fyne.TextWrapWord
 	g.nameLE = widget.NewEntry()
 	g.nameLE.PlaceHolder = "与对方约定一致的连接码"
@@ -264,8 +280,10 @@ func main() {
 	g.sharePortLE = widget.NewEntry()
 	g.sharePortLE.PlaceHolder = "9323"
 	g.sharePortLE.Text = cfg.SharePort
-	g.shareROCB = widget.NewCheck("只读（禁止远端写入）", nil)
+	g.shareROCB = widget.NewCheck("只读", nil)
 	g.shareROCB.Checked = cfg.ShareRO
+	g.mountedList = widget.NewSelect(nil, nil)
+	g.mountedList.PlaceHolder = "暂无挂载"
 	g.mountSel = widget.NewSelect([]string{}, nil)
 	g.mountDriveLE = widget.NewEntry()
 	g.mountDriveLE.PlaceHolder = "Z"
@@ -275,68 +293,13 @@ func main() {
 	g.logTE = widget.NewMultiLineEntry()
 	g.logTE.PlaceHolder = "日志"
 	g.bar = widget.NewProgressBar()
+	g.bar.Hide()
 	g.shareBtn = widget.NewButton(shareStartTx, g.onShareToggle)
 
 	// 顶部：连接码（两个功能共用）+ 一键连接/断开
 	g.connectBtn = widget.NewButton("连接", g.onConnectToggle)
-	codeRow := container.NewBorder(nil, nil, widget.NewLabel("连接码:"), g.connectBtn, g.nameLE)
-
-	// Tab 1：文件互传
-	dirRow := container.NewBorder(nil, nil, widget.NewLabel("接收目录:"), widget.NewButton("浏览…", g.onBrowseDir), g.saveLE)
-	peerRow := container.NewBorder(nil, nil, widget.NewLabel("发送给:"), widget.NewButton("刷新设备", g.onRefresh), g.peerSel)
-
-	// 拖拽区：固定一个不大的高度（默认会被撑满整个 tab，把其它内容挤出屏幕）
-	dropHint := widget.NewLabel("⇩ 把文件拖进本窗口任意位置，松手即发送 ⇩")
-	dropHint.TextStyle = fyne.TextStyle{Bold: true}
-	dropHint.Alignment = fyne.TextAlignCenter
-	dropSub := widget.NewLabel("（也可点击下方按钮选择文件）")
-	dropSub.Alignment = fyne.TextAlignCenter
-	dropRect := canvas.NewRectangle(color.NRGBA{R: 0, G: 0, B: 0, A: 12})
-	dropRect.CornerRadius = 8
-	dropRect.StrokeColor = color.NRGBA{R: 0, G: 0, B: 0, A: 45}
-	dropRect.StrokeWidth = 2
-	dropRect.SetMinSize(fyne.NewSize(0, 150)) // 拖拽区高度上限：不再吞掉整页空间
-	dropInner := container.NewBorder(
-		nil,
-		container.NewPadded(widget.NewButton("选择文件发送…", g.onBrowse)),
-		nil, nil,
-		container.NewCenter(container.NewVBox(dropHint, dropSub)),
-	)
-	dropArea := container.NewStack(dropRect, container.NewPadded(dropInner))
-	tabFile := container.NewVBox(
-		dirRow, peerRow, widget.NewSeparator(), dropArea,
-	)
-
-	// Tab 2：磁盘共享
-	shareDirRow := container.NewBorder(nil, nil, widget.NewLabel("共享目录:"), widget.NewButton("浏览…", g.onBrowseShareDir), g.shareLE)
-	shareCfgRow := container.NewHBox(
-		widget.NewLabel("端口:"),
-		container.NewGridWrap(fyne.NewSize(70, 36), g.sharePortLE),
-		g.shareROCB,
-	)
-	mountHint := widget.NewLabel("— 或挂载对方共享的目录为本机磁盘（选设备即可，IP 自动解析）—")
-	mountDeviceRow := container.NewBorder(nil, nil, widget.NewLabel("挂载设备:"),
-		widget.NewButton("刷新设备", g.onRefresh), g.mountSel)
-	var mountActionRow fyne.CanvasObject
-	if runtime.GOOS == "windows" {
-		// Windows 才需要盘符；与 walk 版保持一致的两行布局，避免控件互相挤压。
-		mountActionRow = container.NewBorder(nil, nil, widget.NewLabel("盘符:"), nil,
-			container.NewHBox(container.NewGridWrap(fyne.NewSize(56, 36), g.mountDriveLE),
-				g.mountBtn, g.unmountBtn))
-	} else {
-		// macOS 自动挂载到 /Volumes 并显示在 Finder「位置」；Linux 由系统决定挂载点。
-		where := "自动挂载到 Finder「位置」"
-		if runtime.GOOS != "darwin" {
-			where = "由系统自动选择挂载位置"
-		}
-		mountActionRow = container.NewBorder(nil, nil, widget.NewLabel("操作:"), nil,
-			container.NewHBox(g.mountBtn, g.unmountBtn, widget.NewLabel(where)))
-	}
-	tabShare := container.NewVBox(
-		shareDirRow, shareCfgRow, g.shareBtn,
-		widget.NewSeparator(),
-		mountHint, mountDeviceRow, mountActionRow,
-	)
+	g.connectBtn.Importance = widget.MediumImportance
+	codeRow := container.NewPadded(container.NewBorder(nil, nil, container.NewHBox(widget.NewIcon(theme.ComputerIcon()), widget.NewLabelWithStyle("连接码", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})), g.connectBtn, g.nameLE))
 
 	if cfg.Target != "" {
 		g.peerSel.Selected = cfg.Target // 恢复上次的发送目标
@@ -345,52 +308,26 @@ func main() {
 		g.mountSel.Selected = cfg.MountTarget // 恢复上次选择（刷新设备后会自动校正）
 	}
 
-	clipSupported := runtime.GOOS == "darwin" || runtime.GOOS == "windows"
-	g.clipSyncCB = widget.NewCheck("开启剪贴板同步（需先连接网络）", func(on bool) { g.onClipSyncToggle() })
-	if clipSupported {
-		g.clipSyncCB.SetChecked(cfg.ClipSync) // 触发回调，但 clipUIReady=false 时不处理
-	} else {
-		g.clipSyncCB.SetChecked(false)
-		g.clipSyncCB.Disable() // Linux 等平台尚未接入剪贴板读写，禁用开关避免误开
-	}
-	g.clipUIReady = true
-	clipDesc := "开启后：本机复制的文字或图片会自动发给所有在线设备；\n收到对方复制的内容会自动写入本机剪贴板，直接粘贴即可。"
-	if !clipSupported {
-		clipDesc = "当前平台暂不支持剪贴板同步（Windows / macOS 可用）。"
-	}
-	tabClip := container.NewVBox(
-		g.clipSyncCB,
-		widget.NewLabel(clipDesc),
-		widget.NewSeparator(),
-		widget.NewLabel("提示：只同步文字和图片，不转发文件。"),
-	)
-
-	tabs := container.NewAppTabs(
-		container.NewTabItem("文件互传", tabFile),
-		container.NewTabItem("磁盘共享", tabShare),
-		container.NewTabItem("剪贴板同步", tabClip),
-		container.NewTabItem("截屏贴图", g.buildShotTab(cfg)),
-		container.NewTabItem("设置", g.buildSettingsTab(cfg)),
-	)
-
 	logScroll := container.NewScroll(g.logTE)
-	logScroll.SetMinSize(fyne.NewSize(0, 130))
+	logScroll.SetMinSize(fyne.NewSize(0, 100))
 
 	// 状态行右侧放「检查更新」按钮：macOS 上主菜单在屏幕顶部菜单栏、窗口里看不到，
 	// 这里留一个可见入口，与 Windows 版「帮助 → 检查更新」功能一致。
 	updateBtn := widget.NewButton("检查更新", g.onCheckUpdate)
-	statusRow := container.NewBorder(nil, nil, nil, updateBtn, g.statusLB)
-
-	// Tab 区整体放进滚动容器：任何一个 Tab 的最小高度都不再把窗口撑到接近满屏
-	// （此前窗口被撑到 620×935，拖拽区吃掉大半屏，底部状态栏/日志被挤出可视范围）。
-	tabsScroll := container.NewScroll(tabs)
-
-	w.SetContent(container.NewBorder(
-		codeRow,
-		container.NewVBox(statusRow, g.bar, widget.NewSeparator(), widget.NewLabel("日志:"), logScroll),
-		nil, nil,
-		tabsScroll,
-	))
+	updateBtn.Importance = widget.LowImportance
+	logs := widget.NewButtonWithIcon("运行日志", theme.HistoryIcon(), nil)
+	logs.Importance = widget.LowImportance
+	logScroll.Hide()
+	logs.OnTapped = func() {
+		if logScroll.Visible() {
+			logScroll.Hide()
+		} else {
+			logScroll.Show()
+		}
+	}
+	statusRow := container.NewBorder(nil, nil, nil, logs, g.statusLB)
+	footer := container.NewVBox(g.bar, widget.NewSeparator(), statusRow, logScroll)
+	w.SetContent(g.workspace(cfg, codeRow, footer, updateBtn))
 
 	// 整个窗口作为拖放区域
 	w.SetOnDropped(func(_ fyne.Position, uris []fyne.URI) {
@@ -450,7 +387,7 @@ func main() {
 				g.logf("[共享] 未自动恢复 share_on=%v share_dir=%q", cfg.ShareOn, cfg.ShareDir)
 			}
 			// 上次开着剪贴板同步：自动恢复（此时已连网）
-			if cfg.ClipSync && clipSupported {
+			if cfg.ClipSync && (runtime.GOOS == "darwin" || runtime.GOOS == "windows") {
 				g.logf("[剪贴板] 检测到同步开关开启，自动恢复…")
 				g.ui(func() {
 					if g.isConnected() && g.clipSyncCB.Checked {
@@ -812,12 +749,20 @@ func (g *fyneGUI) pollOnce() {
 		g.mountSel.Options = items
 		g.peerSel.Refresh()
 		g.mountSel.Refresh()
+		valid := false
+		for _, item := range items {
+			if item == g.mountSel.Selected {
+				valid = true
+			}
+		}
+		if !valid {
+			g.mountSel.ClearSelected()
+		}
 		if prevSelValid {
 			g.peerSel.SetSelected(prevSel)
-			g.mountSel.SetSelected(prevSel)
+
 		} else {
 			g.peerSel.ClearSelected()
-			g.mountSel.ClearSelected()
 			if len(items) == 1 {
 				g.peerSel.SetSelected(items[0])
 				g.mountSel.SetSelected(items[0])
@@ -1143,6 +1088,28 @@ func (g *fyneGUI) setMountBtns(mounted bool) {
 
 // syncMountBtns: 后台检测是否已挂载，再切到对应按钮。控件读取放到 Fyne 主线程，避免竞态。
 func (g *fyneGUI) syncMountBtns() {
+	if runtime.GOOS == "darwin" {
+		hosts := core.MountedMacHosts()
+		g.ui(func() {
+			prev := g.mountedList.Selected
+			g.mountedList.Options = hosts
+			g.mountedList.ClearSelected()
+			if len(hosts) > 0 {
+				g.mountedList.SetSelected(hosts[0])
+				for _, h := range hosts {
+					if h == prev {
+						g.mountedList.SetSelected(h)
+					}
+				}
+				g.unmountBtn.Show()
+			} else {
+				g.unmountBtn.Hide()
+			}
+			g.mountedList.Refresh()
+			g.mountBtn.Show()
+		})
+		return
+	}
 	drive := ""
 	fyne.DoAndWait(func() { drive = g.mountDrive() })
 	mounted := core.IsMounted(drive)
@@ -1393,7 +1360,16 @@ func (g *fyneGUI) onUnmount() {
 			g.syncMountBtns()
 		}()
 		var drive string
-		fyne.DoAndWait(func() { drive = g.mountDrive() })
+		fyne.DoAndWait(func() {
+			drive = g.mountDrive()
+			if runtime.GOOS == "darwin" {
+				drive = g.mountedList.Selected
+			}
+		})
+		if runtime.GOOS == "darwin" && drive == "" {
+			g.setStatus("请选择已挂载的设备")
+			return
+		}
 		res, err := core.UnmountRemote(drive, g.logf)
 		if err != nil {
 			g.logf("[卸载] ✘ %v", err)

@@ -5,6 +5,8 @@ package core
 
 import (
 	"fmt"
+	"golang.org/x/sys/windows"
+	"strings"
 	"syscall"
 	"unsafe"
 )
@@ -65,4 +67,43 @@ func mappingTarget(name string) string {
 		return ""
 	}
 	return syscall.UTF16ToString(buf)
+}
+
+// DesktopDrives includes legacy mappings of known ETF endpoints for display only.
+func DesktopDrives() ([]string, string) {
+	used, e := windows.GetLogicalDrives()
+	if e != nil {
+		return nil, ""
+	}
+	return listDesktopDrives(used, mappingTarget, recordedMount)
+}
+func listDesktopDrives(used uint32, target, record func(string) string) ([]string, string) {
+	known := map[string]bool{}
+	for ch := 'A'; ch <= 'Z'; ch++ {
+		if t := record(string(ch)); t != "" {
+			known[strings.ToLower(t)] = true
+		}
+	}
+	var rows []string
+	free := ""
+	for ch := 'Z'; ch >= 'D'; ch-- {
+		d := string(ch)
+		t := target(d + ":")
+		if t == "" {
+			if free == "" && used&(1<<(ch-'A')) == 0 {
+				free = d
+			}
+			continue
+		}
+		if !known[strings.ToLower(t)] {
+			continue
+		}
+		name := strings.TrimSuffix(strings.TrimPrefix(t, `\\`), `\DavWWWRoot`)
+		label := d + ":  " + strings.Replace(name, "@", ":", 1)
+		if !strings.EqualFold(record(d), t) {
+			label += "（仅查看）"
+		}
+		rows = append(rows, label)
+	}
+	return rows, free
 }

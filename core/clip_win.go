@@ -130,6 +130,32 @@ func ClipboardRead() (result ClipReadResult) {
 }
 
 func clipboardReadLocked() ClipReadResult {
+	if win.IsClipboardFormatAvailable(win.CF_HDROP) {
+		if !openClipboardRetry() {
+			return ClipReadResult{}
+		}
+		defer win.CloseClipboard()
+		h := win.HDROP(win.GetClipboardData(win.CF_HDROP))
+		n := win.DragQueryFile(h, 0xffffffff, nil, 0)
+		if n == 0 || n > 4096 {
+			return ClipReadResult{}
+		}
+		var paths []string
+		for i := uint(0); i < n; i++ {
+			size := win.DragQueryFile(h, i, nil, 0)
+			if size == 0 || size > 32767 {
+				return ClipReadResult{}
+			}
+			buf := make([]uint16, size+1)
+			if win.DragQueryFile(h, i, &buf[0], size+1) != size {
+				return ClipReadResult{}
+			}
+			paths = append(paths, syscall.UTF16ToString(buf))
+		}
+		r := clipPaths(paths)
+		r.Revision = uint64(clipSequence())
+		return r
+	}
 	// 先试图片（PNG / DIB）
 	if pngBytes, ok := readClipPNG(); ok {
 		return ClipReadResult{Kind: "image", Data: pngBytes, Ok: true}
@@ -151,6 +177,19 @@ func ClipboardWrite(kind string, data []byte) error {
 }
 
 func clipboardWriteLocked(kind string, data []byte) error {
+	if kind == "files" {
+		paths, e := decodeClipPaths(data)
+		if e != nil {
+			return e
+		}
+		// DROPFILES, pFiles=20 and fWide=TRUE, followed by a double-NUL terminated list.
+		u := []uint16{20, 0, 0, 0, 0, 0, 0, 0, 1, 0}
+		for _, path := range paths {
+			u = append(u, utf16.Encode([]rune(path))...)
+			u = append(u, 0)
+		}
+		return setClipWords(win.CF_HDROP, append(u, 0))
+	}
 	if kind == "image" {
 		return writeClipPNG(data)
 	}
@@ -191,6 +230,9 @@ func writeClipText(s string) error {
 	// 用户表现为"复制的东西全没了，粘贴是空的"。
 	u := utf16.Encode([]rune(s))
 	u = append(u, 0) // NUL 结尾
+	return setClipWords(win.CF_UNICODETEXT, u)
+}
+func setClipWords(format uint32, u []uint16) error {
 	n := len(u) * 2
 	hg := win.GlobalAlloc(win.GMEM_MOVEABLE, uintptr(n))
 	if hg == 0 {
@@ -213,7 +255,7 @@ func writeClipText(s string) error {
 		win.GlobalFree(hg)
 		return errClipboardSet
 	}
-	if win.SetClipboardData(win.CF_UNICODETEXT, win.HANDLE(hg)) == 0 {
+	if win.SetClipboardData(format, win.HANDLE(hg)) == 0 {
 		win.GlobalFree(hg)
 		return errClipboardSet
 	}

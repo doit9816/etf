@@ -3,6 +3,7 @@ package core
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 )
@@ -276,4 +278,29 @@ func findAllWebdavMounts(host string) []string {
 		}
 	}
 	return res
+}
+
+func macKey(host string) string { return "mac-" + hex.EncodeToString([]byte(host)) }
+func knownMacHost(host string) bool {
+	return host != "" && (recordedMount("mac") == host || recordedMount(macKey(host)) == host)
+}
+
+// MountedMacHosts returns only recorded endpoints still present in the mount table.
+func MountedMacHosts() []string {
+	entries, _ := os.ReadDir(filepath.Dir(mountRecord("mac")))
+	var hosts []string
+	seen := map[string]bool{}
+	for _, entry := range entries {
+		name := entry.Name()
+		if name != "mount-mac" && !strings.HasPrefix(name, "mount-mac-") {
+			continue
+		}
+		host := recordedMount(strings.TrimPrefix(name, "mount-"))
+		if host != "" && !seen[host] && knownMacHost(host) && len(findAllWebdavMounts(host)) > 0 {
+			hosts = append(hosts, host)
+			seen[host] = true
+		}
+	}
+	sort.Strings(hosts)
+	return hosts
 }

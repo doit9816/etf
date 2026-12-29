@@ -22,13 +22,17 @@ import (
 // ClipReadResult: 平台读剪贴板的返回。Kind: "text" | "image"；
 // Data: 文本 UTF-8 字节或 PNG 字节；Ok=false 表示剪贴板无可用内容。
 type ClipReadResult struct {
-	Kind string
-	Data []byte
-	Ok   bool
+	Revision uint64
+	Kind     string
+	Data     []byte
+	Ok       bool
 }
 
 // ClipSync: 剪贴板同步控制器。
 type ClipSync struct {
+	files        atomic.Bool
+	receiving    atomic.Bool
+	sending      atomic.Bool
 	confirmEmpty func() bool
 	transfer     sync.Mutex
 	received     map[string][2]int64
@@ -41,11 +45,12 @@ type ClipSync struct {
 	peers        func() []PeerInfo
 	logf         func(string)
 
-	mu          sync.Mutex
-	running     bool
-	lastLocalFP string // 上次本机读到的内容指纹
-	seq         int64
-	stopCh      chan struct{}
+	mu               sync.Mutex
+	running          bool
+	lastFileRevision uint64
+	lastLocalFP      string // 上次本机读到的内容指纹
+	seq              int64
+	stopCh           chan struct{}
 }
 
 // 全局引用：handleConn 收到 clip 消息时据此写入本机剪贴板。
@@ -99,6 +104,7 @@ func (cs *ClipSync) Start() {
 	if baseline == 0 && cs.readClip != nil {
 		if r := cs.readClip(); r.Ok {
 			cs.lastLocalFP = clipFingerprint(r.Kind, r.Data)
+			cs.lastFileRevision = r.Revision
 		}
 	}
 	cs.stopCh = make(chan struct{})
@@ -180,18 +186,33 @@ func (cs *ClipSync) broadcastChange(stopCh chan struct{}, r ClipReadResult) {
 		cs.mu.Unlock()
 		return
 	}
-	if fp == cs.lastLocalFP { // 没变化
+	if fp == cs.lastLocalFP && (r.Kind != "files" || r.Revision == cs.lastFileRevision) { // 没变化
 		cs.mu.Unlock()
 		return
 	}
 
 	cs.lastLocalFP = fp
+	cs.lastFileRevision = r.Revision
 	cs.seq++
 	seq := cs.seq
 	session := cs.session
 	from := cs.from
 	cs.mu.Unlock()
 
+	if r.Kind == "files" {
+		if cs.files.Load() && cs.sending.CompareAndSwap(false, true) {
+			go func() {
+				defer cs.sending.Store(false)
+				defer RecoverPanic("sendClipFiles")
+				if e := cs.sendFilesClip(stopCh, r.Data); e != nil {
+					cs.say("[剪贴板] 文件未同步：" + e.Error())
+				}
+			}()
+		} else if cs.files.Load() {
+			cs.say("[剪贴板] 正在传输文件，请稍后重新复制")
+		}
+		return
+	}
 	if len(r.Data) > 23<<20 {
 		cs.say("[剪贴板] 内容超过 23 MiB，仅保留在本机")
 		return

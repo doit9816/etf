@@ -216,10 +216,7 @@ func MountRemote(hostPort, password, drive string, logf func(string, ...any)) (s
 			say("[挂载] 对方共享端口不可达: %v", perr)
 			return "", noShareHint(host, port, perr)
 		}
-		if prev := recordedMount("mac"); prev != u.Host && len(findAllWebdavMounts(prev)) != 0 {
-			return "", errors.New("请先卸载之前的 ETF 共享")
-		}
-		if len(findAllWebdavMounts(u.Host)) > 0 && recordedMount("mac") != u.Host {
+		if len(findAllWebdavMounts(u.Host)) > 0 && !knownMacHost(u.Host) {
 			return "", errors.New("该地址已有其他 WebDAV 挂载，请先在 Finder 中检查")
 		}
 		mp := findAliveWebdavMount(u.Host)
@@ -255,7 +252,12 @@ func MountRemote(hostPort, password, drive string, logf func(string, ...any)) (s
 			mp = renamed
 		}
 		// 6. 开启桌面显示网络盘 + 让 Finder 真正把窗口/侧边栏摆出来
-		if e := rememberMount("mac", u.Host); e != nil {
+		if old := recordedMount("mac"); old != "" {
+			_ = rememberMount(macKey(old), old)
+		}
+		if e := rememberMount(macKey(u.Host), u.Host); e == nil {
+			_ = rememberMount("mac", u.Host)
+		} else {
 			say("[挂载] 无法记录目标，请从 Finder 卸载: %v", e)
 		}
 		ensureDesktopMountVisible(say)
@@ -287,7 +289,14 @@ func UnmountRemote(drive string, logf func(string, ...any)) (string, error) {
 		notifyDriveRemoved(drive)
 		return drive + ": 已卸载", nil
 	case "darwin":
-		volumes := findAllWebdavMounts(recordedMount("mac"))
+		host := recordedMount("mac")
+		if strings.Contains(drive, ":") && drive != "Z:" {
+			host = drive
+		}
+		if !knownMacHost(host) {
+			return "", errors.New("请选择已挂载的设备")
+		}
+		volumes := findAllWebdavMounts(host)
 		if len(volumes) != 1 {
 			return "", errors.New("无法唯一确定 ETF 挂载，请在 Finder 中检查")
 		}
@@ -295,7 +304,10 @@ func UnmountRemote(drive string, logf func(string, ...any)) (string, error) {
 		if _, err := runCmdTimeout(10*time.Second, "umount", mp); err != nil {
 			return "", fmt.Errorf("请关闭占用该卷的文件后重试: %w", err)
 		}
-		_ = os.Remove(mountRecord("mac"))
+		_ = os.Remove(mountRecord(macKey(host)))
+		if recordedMount("mac") == host {
+			_ = os.Remove(mountRecord("mac"))
+		}
 		return mp + " 已卸载", nil
 	default:
 		return "", fmt.Errorf("请手动 umount")

@@ -168,19 +168,16 @@ func (g *fyneGUI) logf(format string, a ...any) {
 	writeLog(msg)
 	now := time.Now().Format("15:04:05")
 	g.ui(func() {
-		g.logTE.Text += fmt.Sprintf("[%s] %s\n", now, msg)
+		g.logTE.Text = core.RecentLog(g.logTE.Text + fmt.Sprintf("[%s] %s\n", now, msg))
 		if strings.HasPrefix(msg, "[剪贴板]") && strings.Contains(msg, "文件") {
-			g.statusLB.SetText(msg)
-		}
-		if len(g.logTE.Text) > 64000 {
-			g.logTE.Text = g.logTE.Text[strings.Index(g.logTE.Text[32000:], "\n")+32001:]
+			g.statusLB.SetText(core.StatusLine(msg))
 		}
 		g.logTE.CursorRow = strings.Count(g.logTE.Text, "\n")
 		g.logTE.Refresh()
 	})
 }
 
-func (g *fyneGUI) setStatus(s string) { g.ui(func() { g.statusLB.SetText(s) }) }
+func (g *fyneGUI) setStatus(s string) { g.ui(func() { g.statusLB.SetText(core.StatusLine(s)) }) }
 func (g *fyneGUI) setBar(v float64) {
 	g.ui(func() {
 		g.bar.SetValue(v)
@@ -250,7 +247,7 @@ func main() {
 	}()
 
 	g.statusLB = widget.NewLabel("输入连接码，与另一台设备连接")
-	g.statusLB.Wrapping = fyne.TextWrapWord
+	g.statusLB.Truncation = fyne.TextTruncateEllipsis
 	g.nameLE = widget.NewEntry()
 	g.nameLE.PlaceHolder = "与对方约定一致的连接码"
 	g.nameLE.Text = cfg.Name
@@ -292,6 +289,7 @@ func main() {
 	g.unmountBtn = widget.NewButton("卸载", g.onUnmount)
 	g.logTE = widget.NewMultiLineEntry()
 	g.logTE.PlaceHolder = "日志"
+	g.logTE.Wrapping = fyne.TextWrapBreak
 	g.bar = widget.NewProgressBar()
 	g.bar.Hide()
 	g.shareBtn = widget.NewButton(shareStartTx, g.onShareToggle)

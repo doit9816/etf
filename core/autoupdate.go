@@ -5,6 +5,8 @@
 package core
 
 import (
+	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -16,6 +18,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -31,6 +34,7 @@ const (
 
 // ReleaseInfo: GitHub latest release 的关键信息
 type ReleaseInfo struct {
+	Digest   string
 	Tag      string // 如 v1.0.15
 	Ver      string // 如 1.0.15
 	URL      string // Release 页面
@@ -69,10 +73,11 @@ func CheckUpdate(logf func(string, ...any)) (*ReleaseInfo, bool, error) {
 		HTMLURL    string `json:"html_url"`
 		Prerelease bool   `json:"prerelease"`
 		Assets     []struct {
-			ID   int64  `json:"id"`
-			Name string `json:"name"`
-			Size int64  `json:"size"`
-			URL  string `json:"browser_download_url"`
+			Digest string `json:"digest"`
+			ID     int64  `json:"id"`
+			Name   string `json:"name"`
+			Size   int64  `json:"size"`
+			URL    string `json:"browser_download_url"`
 		} `json:"assets"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&rel); err != nil {
@@ -95,6 +100,7 @@ func CheckUpdate(logf func(string, ...any)) (*ReleaseInfo, bool, error) {
 	}
 	for _, a := range rel.Assets {
 		if want != "" && a.Name == want {
+			info.Digest = a.Digest
 			info.Asset, info.AssetURL, info.Size, info.AssetID = a.Name, a.URL, a.Size, a.ID
 			break
 		}
@@ -140,93 +146,168 @@ func compareVersions(a, b string) int {
 	return 0
 }
 
-// DownloadInstaller: 下载安装包到临时目录，返回文件路径。
-// 下载过程中按进度写日志（约每 10% 一次）。
+var updateLock sync.Mutex
+
+// DownloadInstaller keeps partial downloads across restarts, scoped to one immutable release asset.
 func DownloadInstaller(info *ReleaseInfo, logf func(string, ...any)) (string, error) {
-	if info.AssetURL == "" {
-		return "", fmt.Errorf("当前平台(%s/%s)没有自动升级安装包", runtime.GOOS, runtime.GOARCH)
+	if info == nil || info.AssetURL == "" || info.Size <= 0 || info.Asset == "" || filepath.Base(info.Asset) != info.Asset || !filepath.IsLocal(info.Asset) {
+		return "", fmt.Errorf("安装包信息无效")
 	}
-	say := func(f string, a ...any) {
-		if logf != nil {
-			logf(f, a...)
-		}
+	if !updateLock.TryLock() {
+		return "", fmt.Errorf("更新包正在下载中")
 	}
-	client := &http.Client{Timeout: 10 * time.Minute}
-	say("[更新] 正在下载 %s（%.1f MB）…", info.Asset, float64(info.Size)/1024/1024)
-
-	// browser_download_url 走 github.com，国内常被墙导致下载卡死。
-	// 优先经 api.github.com 的 asset 接口（可达）拿 302 跳转后的 CDN 直链，
-	// 该 CDN（release-assets.githubusercontent.com）国内通常可达。
-	downloadURL := info.AssetURL
+	defer updateLock.Unlock()
+	if logf == nil {
+		logf = func(string, ...any) {}
+	}
+	root, e := os.UserCacheDir()
+	if e != nil {
+		return "", e
+	}
+	key := sha256.Sum256([]byte(fmt.Sprintf("%s/%d/%s/%d/%s", info.Tag, info.AssetID, info.AssetURL, info.Size, info.Digest)))
+	dir := filepath.Join(root, "etf", "updates", fmt.Sprintf("%x", key[:12]))
+	if e = os.MkdirAll(dir, 0700); e != nil {
+		return "", e
+	}
+	dst := filepath.Join(dir, info.Asset)
+	if info.Digest == "" {
+		return "", fmt.Errorf("发布页缺少安装包校验值，请检查更新后重试")
+	}
+	if verifyPackage(dst, info) == nil {
+		return dst, nil
+	}
+	urls := []string{info.AssetURL}
 	if info.AssetID > 0 {
-		apiURL := fmt.Sprintf(assetAPI, info.AssetID)
-		if req, e := http.NewRequest("GET", apiURL, nil); e == nil {
-			req.Header.Set("Accept", "application/octet-stream")
-			req.Header.Set("User-Agent", "etf-updater")
-			noRedirect := &http.Client{
-				Timeout: 30 * time.Second,
-				CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse },
-			}
-			if r, e := noRedirect.Do(req); e == nil {
-				if loc := r.Header.Get("Location"); (r.StatusCode == http.StatusFound || r.StatusCode == http.StatusTemporaryRedirect) && loc != "" {
-					downloadURL = loc
-					say("[更新] 已切换到加速下载地址")
-				}
-				_ = r.Body.Close()
-			}
+		urls = []string{fmt.Sprintf(assetAPI, info.AssetID), info.AssetURL}
+	}
+	client := &http.Client{}
+	for attempt := 0; attempt < 5; attempt++ {
+		if attempt > 0 {
+			logf("[更新] 下载中断，正在重试 %d/4", attempt)
+			time.Sleep(time.Second << uint(attempt-1))
 		}
+		e = downloadPart(client, urls[attempt%len(urls)], dst+".part", info, logf)
+		if e == nil {
+			if e = os.Rename(dst+".part", dst); e != nil {
+				return "", e
+			}
+			logf("[更新] 下载完成，SHA-256 校验通过")
+			return dst, nil
+		}
+		logf("[更新] %v", e)
 	}
+	return "", fmt.Errorf("下载失败：%w。再次检查更新可继续下载", e)
+}
 
-	resp, err := client.Get(downloadURL)
-	if err != nil && downloadURL != info.AssetURL {
-		say("[更新] 加速地址不可用，回退默认地址: %v", err)
-		resp, err = client.Get(info.AssetURL)
-	}
-	if err != nil {
-		return "", fmt.Errorf("下载失败: %v", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("下载失败: HTTP %d", resp.StatusCode)
-	}
-	tmp, err := os.MkdirTemp("", "etf-update-")
-	if err != nil {
-		return "", err
-	}
-	dst := filepath.Join(tmp, info.Asset)
-	f, err := os.Create(dst)
-	if err != nil {
-		return "", err
+func verifyPackage(path string, info *ReleaseInfo) error {
+	f, e := os.Open(path)
+	if e != nil {
+		return e
 	}
 	defer f.Close()
+	h := sha256.New()
+	n, e := io.Copy(h, f)
+	if e != nil {
+		return e
+	}
+	if n != info.Size || !strings.EqualFold(info.Digest, fmt.Sprintf("sha256:%x", h.Sum(nil))) {
+		return fmt.Errorf("安装包校验失败")
+	}
+	return nil
+}
 
-	var got int64
-	buf := make([]byte, 256*1024)
-	nextMark := info.Size / 10
-	for {
-		n, rerr := resp.Body.Read(buf)
+func downloadPart(client *http.Client, url, path string, info *ReleaseInfo, say func(string, ...any)) error {
+	var offset int64
+	if st, e := os.Stat(path); e == nil {
+		offset = st.Size()
+	} else if !os.IsNotExist(e) {
+		return e
+	}
+	if offset >= info.Size {
+		if verifyPackage(path, info) == nil {
+			return nil
+		}
+		if e := os.Remove(path); e != nil {
+			return e
+		}
+		offset = 0
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	timer := time.AfterFunc(45*time.Second, cancel)
+	defer timer.Stop()
+	req, e := http.NewRequestWithContext(ctx, "GET", url, nil)
+	if e != nil {
+		return e
+	}
+	req.Header.Set("Accept", "application/octet-stream")
+	req.Header.Set("Accept-Encoding", "identity")
+	req.Header.Set("User-Agent", "etf-updater")
+	if offset > 0 {
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
+	}
+	resp, e := client.Do(req)
+	if e != nil {
+		return fmt.Errorf("连接下载服务器失败")
+	}
+	defer resp.Body.Close()
+	flags := os.O_CREATE | os.O_WRONLY
+	switch resp.StatusCode {
+	case http.StatusPartialContent:
+		want := fmt.Sprintf("bytes %d-%d/%d", offset, info.Size-1, info.Size)
+		if resp.Header.Get("Content-Range") != want {
+			return fmt.Errorf("服务器返回的续传范围不匹配")
+		}
+		flags |= os.O_APPEND
+		say("[更新] 从 %.1f%% 继续下载", 100*float64(offset)/float64(info.Size))
+	case http.StatusOK:
+		if offset > 0 {
+			say("[更新] 此地址不支持续传，重新下载")
+		}
+		offset = 0
+		flags |= os.O_TRUNC
+	default:
+		return fmt.Errorf("下载服务器返回 HTTP %d", resp.StatusCode)
+	}
+	if resp.ContentLength >= 0 && resp.ContentLength != info.Size-offset {
+		return fmt.Errorf("安装包响应长度不匹配")
+	}
+	f, e := os.OpenFile(path, flags, 0600)
+	if e != nil {
+		return e
+	}
+	got := offset
+	next := (got*10/info.Size + 1) * 10
+	buf := make([]byte, 128<<10)
+	for got < info.Size {
+		timer.Reset(45 * time.Second)
+		n, readErr := resp.Body.Read(buf[:min(int64(len(buf)), info.Size-got)])
 		if n > 0 {
-			if _, werr := f.Write(buf[:n]); werr != nil {
-				return "", werr
+			if _, e = f.Write(buf[:n]); e != nil {
+				f.Close()
+				return e
 			}
 			got += int64(n)
-			if info.Size > 0 && got >= nextMark && got < info.Size {
-				say("[更新] 下载中… %d%%", got*100/info.Size)
-				nextMark += info.Size / 10
+			if pct := got * 100 / info.Size; pct >= next && pct < 100 {
+				say("[更新] 下载中… %d%%", pct)
+				next = (pct/10 + 1) * 10
 			}
 		}
-		if rerr == io.EOF {
+		if readErr != nil {
 			break
 		}
-		if rerr != nil {
-			return "", rerr
-		}
 	}
-	if info.Size > 0 && got != info.Size {
-		return "", fmt.Errorf("下载不完整: %d/%d 字节", got, info.Size)
+	if e = f.Close(); e != nil {
+		return e
 	}
-	say("[更新] 下载完成: %s", dst)
-	return dst, nil
+	if got != info.Size {
+		return fmt.Errorf("连接中断，已保留 %d/%d 字节", got, info.Size)
+	}
+	if e = verifyPackage(path, info); e != nil {
+		os.Remove(path)
+		return e
+	}
+	return nil
 }
 
 // ApplyUpdate: 启动安装包升级。Windows 下会安排 2 秒后启动安装器，

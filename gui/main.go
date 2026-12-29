@@ -210,13 +210,27 @@ func (g *etfGUI) logf(format string, a ...any) {
 	writeLog(msg)
 	now := time.Now().Format("15:04:05")
 	g.uiSync(func() {
-		g.logTE.AppendText(fmt.Sprintf("[%s] %s\r\n", now, msg))
+		line := fmt.Sprintf("[%s] %s\r\n", now, msg)
+		if g.logTE.TextLength()+len(line) > 24000 {
+			g.logTE.SetText(core.RecentLog(g.logTE.Text() + line))
+			n := g.logTE.TextLength()
+			g.logTE.SetTextSelection(n, n)
+			g.logTE.ScrollToCaret()
+		} else {
+			g.logTE.AppendText(line)
+		}
 	})
+}
+
+func (g *etfGUI) showStatusLine(s string) {
+	line := core.StatusLine(s)
+	g.statusLB.SetText(truncateRunes(line, 160))
+	g.statusLB.SetToolTipText(truncateRunes(line, 512))
 }
 
 func (g *etfGUI) setStatus(s string) {
 	g.uiSync(func() {
-		g.statusLB.SetText(s)
+		g.showStatusLine(s)
 		// 托盘菜单/悬浮提示同步状态，缩到托盘后也能看出在干什么
 		if g.trayStatus != nil {
 			_ = g.trayStatus.SetText("状态: " + truncateRunes(s, 50))
@@ -319,13 +333,13 @@ func main() {
 				AssignTo: &g.tabs,
 				Pages:    []TabPage{g.buildTransferTab(cfg), g.buildShareTab(cfg), g.buildClipboardTab(cfg), g.buildShotTab(cfg), g.buildSettingsTab(cfg)},
 			},
-			Label{AssignTo: &g.statusLB, Text: "就绪。填好连接码 → 点「连接」→ 拖文件即发。"},
+			Label{AssignTo: &g.statusLB, EllipsisMode: EllipsisEnd, Text: "就绪。填好连接码 → 点「连接」→ 拖文件即发。"},
 			ProgressBar{AssignTo: &g.bar, MinValue: 0, MaxValue: 100, MinSize: Size{Height: 12}},
 			GroupBox{
-				Title:  "日志",
+				Title: "日志", MaxSize: Size{Height: 156},
 				Layout: VBox{},
 				Children: []Widget{
-					TextEdit{AssignTo: &g.logTE, ReadOnly: true, VScroll: true, MinSize: Size{Height: 130}},
+					TextEdit{AssignTo: &g.logTE, ReadOnly: true, VScroll: true, MinSize: Size{Height: 96}, MaxSize: Size{Height: 120}},
 				},
 			},
 		},
@@ -975,7 +989,7 @@ func (g *etfGUI) send(paths []string) {
 				pct := int(p.Done * 100 / max64(p.FileSize, 1))
 				g.uiSync(func() {
 					g.bar.SetValue(int(pct))
-					g.statusLB.SetText(fmt.Sprintf("发送中 (%d/%d): %s  %d%%",
+					g.showStatusLine(fmt.Sprintf("发送中 (%d/%d): %s  %d%%",
 						p.FileIdx+1, p.FileCount, p.File, pct))
 				})
 			}

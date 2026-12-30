@@ -20,6 +20,8 @@ RequestExecutionLevel admin
 ; 打包文件来源
 !define PKGDIR "dist\pkg\etf-windows-amd64"
 
+!define MUI_ICON "gui\etf.ico"
+!define MUI_UNICON "gui\etf.ico"
 !define MUI_ABORTWARNING
 !define MUI_FINISHPAGE_RUN         "$INSTDIR\${EXE}"
 !define MUI_FINISHPAGE_RUN_TEXT    "立即运行 ${APPNAME}"

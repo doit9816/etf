@@ -634,8 +634,10 @@ func recvFile(r io.Reader, outDir string, f fileInfo, say func(string, ...any)) 
 
 	var done int64
 	buf := make([]byte, 1<<20)
+	// All files share one stream. Leave bytes belonging to the next file
+	// in the buffered reader, even if they arrived in the same TCP packet.
 	for done < f.Size {
-		n, err := r.Read(buf)
+		n, err := r.Read(buf[:min(int64(len(buf)), f.Size-done)])
 		if n > 0 {
 			if _, werr := out.Write(buf[:n]); werr != nil {
 				return werr

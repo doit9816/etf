@@ -24,7 +24,7 @@ func (g *etfGUI) checkUpdateSilent() {
 		return
 	}
 	if hasNew {
-		g.setStatus("发现新版本 " + info.Tag + "，菜单「检查更新」可一键升级")
+		g.setStatus("发现新版本 " + info.Tag + "，侧栏「检查更新」可一键升级")
 	}
 }
 
@@ -87,7 +87,7 @@ func (g *etfGUI) onCheckUpdate() {
 	}()
 }
 
-// setupUpdate: 启动静默检测（菜单入口在 MainWindow 声明里）
+// setupUpdate: 启动静默检测（手动入口在侧栏）
 func setupUpdate(g *etfGUI) {
 	go g.checkUpdateSilent()
 }

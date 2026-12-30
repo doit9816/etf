@@ -131,7 +131,7 @@ func (g *fyneGUI) buildShotTab(cfg guiConfig) fyne.CanvasObject {
 		widget.NewButton("打开文件夹", g.onOpenShotDir),
 	)
 
-	hint := widget.NewLabel("截图默认只复制到剪贴板、不保存文件；需要留档请到「设置」页打开「截图后保存到本地文件」。")
+	hint := widget.NewLabel("在设置中开启截图保存后，可点击下方记录贴图。")
 	hint.Wrapping = fyne.TextWrapWord
 
 	// 截图记录
@@ -151,13 +151,14 @@ func (g *fyneGUI) buildShotTab(cfg guiConfig) fyne.CanvasObject {
 		g.shotList.UnselectAll()
 	}
 	g.reloadShotList()
-	listBox := widget.NewCard("截图记录（点一项即贴到屏幕）", "最近的在前", g.shotList)
+	listBox := container.NewBorder(label("截图记录"), nil, nil, nil, g.shotList)
 
-	clearBtn := widget.NewButton("清空记录（删除截图文件）", g.onClearShots)
+	clearBtn := widget.NewButton("删除截图文件", g.onClearShots)
+	clearBtn.Importance = widget.DangerImportance
 
 	return container.NewBorder(
 		container.NewVBox(btns, hint),
-		container.NewVBox(clearBtn),
+		container.NewBorder(nil, nil, nil, clearBtn),
 		nil, nil, listBox,
 	)
 }

@@ -183,6 +183,8 @@ func TestClipSyncRecoverWhenWriteLeavesEmpty(t *testing.T) {
 	peersFunc := func() []PeerInfo { return nil }
 
 	cs := NewClipSync("tester", readClip, writeClip, peersFunc, func(string) {})
+	// 判空也必须读取模拟剪贴板，避免结果取决于运行测试的机器上复制了什么。
+	cs.confirmEmpty = func() bool { return !readClip().Ok }
 	cs.Start()
 	defer cs.Stop()
 

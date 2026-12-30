@@ -1,0 +1,79 @@
+//go:build !windows
+
+package main
+
+import (
+	"fmt"
+	"image/png"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/test"
+	"fyne.io/fyne/v2/theme"
+	"fyne.io/fyne/v2/widget"
+
+	"etf/core/desktop"
+)
+
+func TestWorkspaceNavigation(t *testing.T) {
+	a := test.NewApp()
+	defer a.Quit()
+	a.Settings().SetTheme(workspaceTheme{theme.DefaultTheme()})
+	cfg := guiConfig{Name: "", SaveDir: "/Users/demo/etf-downloads", ShotDir: t.TempDir(), SharePort: "9323"}
+	w := a.NewWindow("ETF")
+	g := &fyneGUI{w: w}
+	g.sm = newShotMgr(g, cfg)
+	w.SetContent(g.workspace(cfg))
+	w.Resize(fyne.NewSize(940, 660))
+	w.Show()
+	g.peerSel.Options = []string{"Mac mini", "Windows"}
+	g.peerSel.SetSelected("Windows")
+	g.mountedList.Options = []string{"Mac mini", "MacBook Pro"}
+	g.mountedList.SetSelected("MacBook Pro")
+	long := strings.Repeat("长日志123456789", 500)
+	g.appendLog(long + "\n")
+	if len(g.logLines) != 1 || g.logLines[0] != long {
+		t.Fatal("incomplete log detail")
+	}
+	g.statusLB.SetText("使用相同的连接码，与其他设备连接")
+	for i, b := range g.nav {
+		test.Tap(b)
+		if g.heading.Text != desktop.Pages[i].Title {
+			t.Errorf("navigation %d failed", i)
+		}
+		if out := os.Getenv("ETF_UI_PREVIEW"); out != "" {
+			f, err := os.Create(filepath.Join(out, fmt.Sprintf("mac%d.png", i)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = png.Encode(f, w.Canvas().Capture())
+			f.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		g.statusLB.SetText(strings.Repeat("网络超时", 120))
+		size := w.Content().MinSize()
+		g.statusLB.SetText("使用相同的连接码，与其他设备连接")
+		if size.Width > 940 || size.Height > 660 {
+			t.Errorf("page %d needs %v", i, size)
+		}
+	}
+	test.Tap(g.nav[0])
+	if g.peerSel.Selected != "Windows" || g.mountedList.Selected != "MacBook Pro" || g.saveLE.Text != cfg.SaveDir || g.nameLE.Text != cfg.Name {
+		t.Error("selection lost")
+	}
+	for _, b := range []*widget.Button{g.connectBtn, g.shareBtn, g.mountBtn} {
+		g.statusLB.SetText("")
+		test.Tap(b)
+		if g.statusLB.Text != "请先填写连接码" {
+			t.Errorf("%s did not validate empty code: %s", b.Text, g.statusLB.Text)
+		}
+	}
+	if g.clipFilesCB.Checked {
+		t.Error("file sync should be opt-in")
+	}
+}

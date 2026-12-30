@@ -11,7 +11,6 @@ import (
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/driver/desktop"
-	"fyne.io/fyne/v2/theme"
 )
 
 // trayLabel: 各平台对托盘位置的称呼（用于文案）
@@ -31,18 +30,7 @@ func (g *fyneGUI) initTray(a fyne.App) {
 	g.app = a
 	g.desk = desk
 
-	var res fyne.Resource
-	if runtime.GOOS == "darwin" {
-		// macOS 菜单栏：模板图由系统按浅色/深色自动反色
-		if b := trayIconTemplatePNG(); len(b) > 0 {
-			res = theme.NewThemedResource(fyne.NewStaticResource("etf-tray.png", b))
-		}
-	} else if b := trayIconColorPNG(); len(b) > 0 {
-		res = fyne.NewStaticResource("etf-tray.png", b)
-	}
-	if res != nil {
-		desk.SetSystemTrayIcon(res)
-	}
+	desk.SetSystemTrayIcon(a.Icon())
 	desk.SetSystemTrayMenu(g.buildTrayMenu())
 	g.trayReady = true
 

@@ -72,6 +72,13 @@ func activateWindowByTitle(title string) {
 // initTray: 创建托盘图标 + 右键菜单 + 接管关闭按钮
 func (g *etfGUI) initTray() {
 	dbg("initTray 开始")
+	// Resource 1 is also used by Explorer and application shortcuts.
+	if ic, err := walk.NewIconFromResourceId(1); err == nil {
+		g.trayIcon = ic
+		g.mw.SetIcon(ic)
+	} else {
+		g.logf("[界面] 加载应用图标失败: %v", err)
+	}
 	ni, err := walk.NewNotifyIcon(g.mw)
 	if err != nil {
 		dbg("NewNotifyIcon 失败: %v", err)
@@ -81,14 +88,10 @@ func (g *etfGUI) initTray() {
 	dbg("NewNotifyIcon 成功")
 	g.ni = ni
 
-	if ic, err := walk.NewIconFromImage(appIconImage()); err == nil {
-		g.trayIcon = ic
-		if err := ni.SetIcon(ic); err != nil {
+	if g.trayIcon != nil {
+		if err := ni.SetIcon(g.trayIcon); err != nil {
 			dbg("SetIcon 失败: %v", err)
 		}
-		g.mw.SetIcon(ic)
-	} else {
-		dbg("图标生成失败: %v", err)
 	}
 	if err := ni.SetToolTip("etf 快传 · 正在运行"); err != nil {
 		dbg("SetToolTip 失败: %v", err)

@@ -1,6 +1,8 @@
 package core
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -8,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -252,6 +255,22 @@ func killExternalCore() {
 
 // 日志通过 logf 回调输出（可为 nil，等效打印到 stdout）。
 func EnsureNetwork(name, secret string, customNodes []string, top int, staticVIP string, logf func(string)) (string, error) {
+	return ensureNetwork(name, secret, customNodes, top, staticVIP, logf, nil, startViaDLL)
+}
+
+type dllStarter func(name, secret string, peers []string, vip string) (string, error)
+
+func preferReachable(ranked []nodeLat, preferred []string) {
+	if len(preferred) == 0 {
+		return
+	}
+	priority := func(n nodeLat) bool { return n.Ms >= 0 && slices.Contains(preferred, n.Addr) }
+	sort.SliceStable(ranked, func(i, j int) bool {
+		return priority(ranked[i]) && !priority(ranked[j])
+	})
+}
+
+func ensureNetwork(name, secret string, customNodes []string, top int, staticVIP string, logf func(string), preferred []string, startDLL dllStarter) (string, error) {
 	netEnsureMu.Lock()
 	defer netEnsureMu.Unlock()
 
@@ -328,8 +347,13 @@ func EnsureNetwork(name, secret string, customNodes []string, top int, staticVIP
 		}
 	}
 
-	say("[网络] 正在连接服务器（自动测速选取最优线路）...")
+	if len(preferred) > 0 {
+		say("[网络] 正在检测优先线路和备用线路…")
+	} else {
+		say("[网络] 正在连接服务器（自动测速选取最优线路）...")
+	}
 	ranked := probeNodes(uniq)
+	preferReachable(ranked, preferred)
 	var best []string
 	for _, r := range ranked {
 		if r.Ms >= 0 {
@@ -380,20 +404,25 @@ func EnsureNetwork(name, secret string, customNodes []string, top int, staticVIP
 	}
 
 	// 方式一：easytier_ffi.dll 进程内组网（优先）
-	if err := loadFfi(); err == nil {
-		vip, err := startViaDLL(name, secret, picked, staticVIP)
-		if err == nil {
+	dllErr := loadFfi()
+	if dllErr == nil {
+		var vip string
+		vip, dllErr = startDLL(name, secret, picked, staticVIP)
+		if dllErr == nil {
 			currentNetName = name
 			say("[网络] 连接成功，本机地址: %s", vip)
 			return vip, nil
 		}
-		say("[网络] 内置连接方式失败，改用备用方式: %v", err)
+		if errors.Is(dllErr, context.Canceled) {
+			return "", dllErr
+		}
 	}
-
-	// 方式二：拉起 etfnet-core 子进程
+	// The Windows installer normally ships just the DLL. Preserve its actual
+	// failure instead of replacing it with an unrelated PATH lookup error.
 	if _, err := exec.LookPath(easytierCoreBin()); err != nil {
-		return "", fmt.Errorf("内置组网失败（%v），且未找到备用核心组件，请确认程序文件完整", err)
+		return "", fmt.Errorf("内置组网失败: %w", dllErr)
 	}
+	say("[网络] 内置连接方式失败，改用备用方式: %v", dllErr)
 
 	args := []string{"-d", "--network-name", name, "--network-secret", secret}
 	for _, p := range picked {
@@ -471,6 +500,8 @@ func stopNetworkLocked(say func(string, ...any)) {
 	say("[网络] 已断开连接")
 }
 
+func instanceDeviceName() string { return fmt.Sprintf("etf%x", os.Getpid()%0xffffff) }
+
 // buildInstanceToml: 生成进程内组网用的 TOML 配置
 func buildInstanceToml(name, secret string, peers []string, vip string) string {
 	host, _ := os.Hostname()
@@ -491,7 +522,7 @@ func buildInstanceToml(name, secret string, peers []string, vip string) string {
 	}
 	toml.WriteString("listeners = []\n") // 避免与机器上其他实例端口冲突
 	// 每个实例独立 TUN 网卡名，避免与同机其他 EasyTier 实例（官方 easytier-gui 等）的 et_1 冲突
-	fmt.Fprintf(&toml, "\n[flags]\ndev_name = %q\n", "etf"+fmt.Sprintf("%x", os.Getpid()%0xffffff))
+	fmt.Fprintf(&toml, "\n[flags]\ndev_name = %q\n", instanceDeviceName())
 	fmt.Fprintf(&toml, "\n[network_identity]\nnetwork_name = %q\nnetwork_secret = %q\n", name, secret)
 	for _, p := range peers {
 		fmt.Fprintf(&toml, "\n[[peer]]\nuri = %q\n", p)

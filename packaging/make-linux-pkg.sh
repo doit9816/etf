@@ -45,17 +45,19 @@ elif command -v rpm >/dev/null 2>&1 && rpm -q etf >/dev/null 2>&1; then
 else
   rm -f /usr/local/bin/etf /usr/local/bin/etf-gui /usr/local/bin/etfnet-core \
         /usr/local/bin/etfnet-cli /usr/local/bin/etf-uninstall \
-        /usr/share/applications/etf.desktop
+        /usr/share/pixmaps/etf.png /usr/share/applications/etf.desktop
   echo "etf 快传已卸载"
 fi
 EOF
 chmod 755 "$WORK/usr/local/bin/etf-uninstall"
 
 # 桌面启动项：GUI 需要 root 建虚拟网卡，用 pkexec 提权（弹系统密码框）
+install -Dm644 "$(dirname "$0")/../core/desktop/brand.png" "$WORK/usr/share/pixmaps/etf.png"
 cat > "$WORK/usr/share/applications/etf.desktop" <<'EOF'
 [Desktop Entry]
 Type=Application
 Name=etf 快传
+Icon=etf
 Comment=跨网络文件互传与磁盘共享
 Exec=pkexec /usr/local/bin/etf-gui
 Terminal=false

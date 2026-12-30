@@ -5,7 +5,9 @@
 package core
 
 import (
+	"context"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -61,12 +63,6 @@ func loadFfi() error {
 
 var errFfiNotFound = fmt.Errorf("核心组件缺失（etfnet.dll），请将其放到程序同目录")
 
-// cStr: 生成 NUL 结尾的 C 字符串指针
-func cStr(s string) uintptr {
-	b := append([]byte(s), 0)
-	return uintptr(unsafe.Pointer(&b[0]))
-}
-
 var modKernel32 = syscall.NewLazyDLL("kernel32.dll")
 var procLstrlenA = modKernel32.NewProc("lstrlenA")
 
@@ -92,15 +88,6 @@ func getFfiErr() string {
 		procFree.Call(p)
 	}
 	return msg
-}
-
-func mustUintptr(a uintptr, _ uintptr, _ error) uintptr { return a }
-
-// 锁线程执行 FFI 调用，避免 goroutine 迁移导致线程本地错误信息丢失
-func ffiCall(fn func() uintptr) uintptr {
-	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
-	return fn()
 }
 
 // collectFfiInfos: 列出运行中实例 {实例名: 运行信息JSON}
@@ -130,38 +117,108 @@ func collectFfiInfos() map[string]string {
 
 type kvPairC struct{ key, value uintptr }
 
-// startViaDLL: 进程内启动组网实例，等待虚拟 IP，失败返回错误
-func startViaDLL(name, secret string, peers []string, vip string) (string, error) {
-	if err := loadFfi(); err != nil {
-		return "", err
-	}
-	rc := ffiCall(func() uintptr { return mustUintptr(procRun.Call(cStr(buildInstanceToml(name, secret, peers, vip)))) })
-	if rc != 0 {
-		return "", fmt.Errorf("进程内启动失败: %s", getFfiErr())
-	}
-
-	for i := 0; i < 30; i++ {
-		for _, info := range collectFfiInfos() {
-			if v := extractVIP(info); v != "" {
-				return v, nil
-			}
-		}
-		time.Sleep(2 * time.Second)
-	}
-	return "", fmt.Errorf("进程内组网 60s 内未获得虚拟 IP（检查网络名/密码/节点可达性）")
+// The desktop owns the lifetime of a pending connection. DHCP may finish
+// well after the CLI timeout, especially when reconnecting an existing TUN.
+func EnsureDesktopNetwork(ctx context.Context, name, secret string, preferred []string, logf func(string), progress func(time.Duration)) (string, error) {
+	return ensureNetwork(name, secret, nil, 3, "", logf, preferred, func(name, secret string, peers []string, vip string) (string, error) {
+		return runWindowsNetwork(ctx, name, secret, peers, vip, progress)
+	})
 }
 
-// StopDLLInstance: 停止本进程的进程内组网实例
+func startViaDLL(name, secret string, peers []string, vip string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	return runWindowsNetwork(ctx, name, secret, peers, vip, nil)
+}
+
+func launchInstance(config string) error {
+	raw, err := syscall.BytePtrFromString(config)
+	if err != nil {
+		return err
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	rc, _, _ := procRun.Call(uintptr(unsafe.Pointer(raw)))
+	runtime.KeepAlive(raw)
+	if rc != 0 {
+		return fmt.Errorf("进程内启动失败: %s", getFfiErr())
+	}
+	return nil
+}
+
+func runWindowsNetwork(ctx context.Context, name, secret string, peers []string, vip string, progress func(time.Duration)) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if err := launchInstance(buildInstanceToml(name, secret, peers, vip)); err != nil {
+		return "", err
+	}
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	addr, err := waitForAddress(ctx, time.Now(), ticker.C, windowsAdapterIP, progress)
+	if err != nil {
+		StopDLLInstance()
+		currentInstName = ""
+		if err == context.DeadlineExceeded {
+			return "", fmt.Errorf("等待虚拟地址超时: %w", err)
+		}
+	}
+	return addr, err
+}
+
+// Read the adapter requested in buildInstanceToml, not another VPN's address.
+// On Windows the DLL can report a lease before the OS can bind the receiver.
+func windowsAdapterIP() string {
+	nic, err := net.InterfaceByName(instanceDeviceName())
+	if err != nil || nic.Flags&net.FlagUp == 0 {
+		return ""
+	}
+	addrs, err := nic.Addrs()
+	if err != nil {
+		return ""
+	}
+	for _, addr := range addrs {
+		if n, ok := addr.(*net.IPNet); ok && n.IP.To4() != nil && n.IP.IsGlobalUnicast() {
+			return n.IP.String()
+		}
+	}
+	return ""
+}
+
+func waitForAddress(ctx context.Context, start time.Time, ticks <-chan time.Time, probe func() string, progress func(time.Duration)) (string, error) {
+	elapsed := time.Duration(0)
+	for {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		if addr := probe(); addr != "" {
+			return addr, nil
+		}
+		if progress != nil {
+			progress(elapsed)
+		}
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case t, ok := <-ticks:
+			if !ok {
+				return "", fmt.Errorf("等待虚拟地址时计时器已停止")
+			}
+			elapsed = t.Sub(start)
+		}
+	}
+}
+
 func StopDLLInstance() {
 	if err := loadFfi(); err != nil || currentInstName == "" {
 		return
 	}
-	name := cStr(currentInstName)
-	arr := []uintptr{name}
-	ffiCall(func() uintptr {
-		procDel.Call(uintptr(unsafe.Pointer(&arr[0])), 1)
-		return 0
-	})
+	name, err := syscall.BytePtrFromString(currentInstName)
+	if err != nil {
+		return
+	}
+	procDel.Call(uintptr(unsafe.Pointer(&name)), 1)
+	runtime.KeepAlive(name)
 }
 
 // ffiInstanceAlive: 本进程内是否有组网实例在跑（改连接码时判断是否需要先停旧实例）

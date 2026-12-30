@@ -125,6 +125,7 @@ foreach ($t in $Targets) {
         Copy-Item "$PSScriptRoot\packaging\src-build.sh" (Join-Path $src "build.sh") -Force
         Copy-Item "gui-fyne\*.go" (Join-Path $src "gui-fyne") -Force
         Copy-Item "core\*.go" (Join-Path $src "core") -Force
+        Copy-Item "core\desktop" (Join-Path $src "core") -Recurse -Force
     }
     Write-Host "  [OK] $($dir.Replace('$PSScriptRoot\',''))"
 }

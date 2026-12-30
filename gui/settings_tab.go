@@ -10,7 +10,7 @@ import (
 )
 
 // buildSettingsTab: 构造「设置」页（mw.Create 前调用）
-func (g *etfGUI) buildSettingsTab(cfg guiConfig) TabPage {
+func (g *etfGUI) buildSettingsTab(cfg guiConfig) Composite {
 	g.hotLabels = map[int]*walk.Label{}
 	g.hotPtrs = map[int]**walk.Label{}
 
@@ -21,79 +21,18 @@ func (g *etfGUI) buildSettingsTab(cfg guiConfig) TabPage {
 		p := new(*walk.Label)
 		g.hotPtrs[id] = p
 		id := id
-		hotChildren = append(hotChildren,
-			Label{Text: hkNames[id] + ":"},
-			Label{AssignTo: p, Text: g.sm.hotkeyOf(id)},
-			PushButton{Text: "修改", OnClicked: func() { g.onEditHotkey(id) }},
-			PushButton{Text: "恢复默认", OnClicked: func() { g.onResetHotkey(id) }},
-		)
+		hotChildren = append(hotChildren, row(
+			Label{Text: hkNames[id], MinSize: Size{Width: 130}}, Label{AssignTo: p, Text: g.sm.hotkeyOf(id), TextColor: blue}, HSpacer{},
+			g.action("修改", 66, func() { g.onEditHotkey(id) }), g.action("恢复默认", 92, func() { g.onResetHotkey(id) })))
 	}
-
-	return TabPage{
-		Title: "设置",
-		Content: Composite{
-			Layout: VBox{Margins: Margins{Left: 8, Top: 10, Right: 8, Bottom: 8}, Spacing: 10},
-			Children: []Widget{
-				GroupBox{
-					Title:  "截图",
-					Layout: VBox{Margins: Margins{Left: 10, Top: 8, Right: 10, Bottom: 8}, Spacing: 6},
-					Children: []Widget{
-						CheckBox{
-							AssignTo:  &g.shotSaveCB,
-							Text:      "截图后保存到本地文件（关闭时只复制到剪贴板，不写盘）",
-							Checked:   cfg.ShotSave,
-							OnClicked: g.onShotSaveToggle,
-						},
-						Composite{
-							Layout: Grid{Columns: 2, Spacing: 8, Margins: Margins{Left: 0, Right: 0}},
-							Children: []Widget{
-								Label{Text: "保存目录:"},
-								LineEdit{AssignTo: &g.shotDirLE, Text: cfg.ShotDir, CueBanner: shotDirDefault()},
-								Label{Text: ""},
-								Composite{
-									Layout: HBox{Margins: Margins{}, Spacing: 6},
-									Children: []Widget{
-										PushButton{Text: "浏览…", OnClicked: g.onBrowseShotDir},
-										PushButton{Text: "打开文件夹", OnClicked: g.onOpenShotDir},
-										PushButton{Text: "恢复默认", OnClicked: g.onResetShotDir},
-									},
-								},
-							},
-						},
-						Label{Text: "默认不落盘：截屏 → 标注 → 点「复制到剪贴板」即可。"},
-						Label{Text: "打开开关后，截图会写入上面的目录，并出现在「截屏贴图」页的截图记录里。"},
-					},
-				},
-				GroupBox{
-					Title:  "全局快捷键（在其他程序界面也能按）",
-					Layout: VBox{Margins: Margins{Left: 10, Top: 8, Right: 10, Bottom: 8}, Spacing: 6},
-					Children: []Widget{
-						Composite{
-							Layout:   Grid{Columns: 4, Spacing: 6, Margins: Margins{Left: 0, Right: 0}},
-							Children: hotChildren,
-						},
-						CheckBox{AssignTo: &g.hotDisableCB, Text: "禁用所有快捷键", Checked: cfg.HotDisabled, OnClicked: g.onHotDisabledToggle},
-					},
-				},
-				GroupBox{
-					Title:  "通用",
-					Layout: VBox{Margins: Margins{Left: 10, Top: 8, Right: 10, Bottom: 8}, Spacing: 6},
-					Children: []Widget{
-						CheckBox{
-							AssignTo:  &g.exitCloseCB,
-							Text:      "关闭窗口时直接退出程序（不驻留系统托盘）",
-							Checked:   cfg.ExitOnClose,
-							OnClicked: g.onExitOnCloseToggle,
-						},
-					},
-				},
-				VSpacer{},
-			},
-		},
-	}
+	return column(8, title("截图保存"),
+		CheckBox{AssignTo: &g.shotSaveCB, Text: "截图后保存到本地文件，关闭时仅复制到剪贴板", Checked: cfg.ShotSave, OnClicked: g.onShotSaveToggle},
+		row(LineEdit{AssignTo: &g.shotDirLE, Text: cfg.ShotDir, CueBanner: shotDirDefault()}, g.action("浏览", 62, g.onBrowseShotDir), g.action("打开文件夹", 100, g.onOpenShotDir), g.action("恢复默认", 92, g.onResetShotDir)),
+		VSeparator{}, row(title("全局快捷键"), HSpacer{}, CheckBox{AssignTo: &g.hotDisableCB, Text: "禁用所有快捷键", Checked: cfg.HotDisabled, OnClicked: g.onHotDisabledToggle}),
+		column(5, hotChildren...), VSeparator{}, title("窗口行为"),
+		CheckBox{AssignTo: &g.exitCloseCB, Text: "关闭窗口时直接退出程序，不驻留系统托盘", Checked: cfg.ExitOnClose, OnClicked: g.onExitOnCloseToggle}, VSpacer{})
 }
 
-// onShotSaveToggle: 切换「截图是否落盘」，立即生效并写入配置
 func (g *etfGUI) onShotSaveToggle() {
 	on := g.shotSaveCB.Checked()
 	g.sm.setSaveFiles(on)

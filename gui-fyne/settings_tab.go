@@ -14,26 +14,16 @@ func (g *fyneGUI) buildSettingsTab(cfg guiConfig) fyne.CanvasObject {
 	g.hotLBs = map[int]*widget.Label{}
 
 	// 截图：落盘开关 + 保存目录
-	g.shotSaveCB = widget.NewCheck("截图后保存到本地文件（关闭时只复制到剪贴板，不写盘）", nil)
+	g.shotSaveCB = widget.NewCheck("截图后保存到本地文件，关闭时仅复制到剪贴板", nil)
 	g.shotSaveCB.SetChecked(cfg.ShotSave)
 	g.shotSaveCB.OnChanged = func(on bool) { g.onShotSaveToggle(on) }
 
 	g.shotDirLE = widget.NewEntry()
 	g.shotDirLE.SetText(cfg.ShotDir)
 	g.shotDirLE.SetPlaceHolder(g.sm.dir)
-	// 输入框独占一行，按钮单独一行（窗口窄时不会被裁掉）
-	dirRow := container.NewVBox(
-		container.NewBorder(nil, nil, widget.NewLabel("保存目录:"), nil, g.shotDirLE),
-		container.NewHBox(
-			widget.NewButton("浏览…", g.onBrowseShotDir),
-			widget.NewButton("打开文件夹", g.onOpenShotDir),
-			widget.NewButton("恢复默认", g.onResetShotDir),
-		),
-	)
+	dirRow := container.NewBorder(nil, nil, nil, container.NewHBox(widget.NewButton("浏览", g.onBrowseShotDir), widget.NewButton("打开文件夹", g.onOpenShotDir), widget.NewButton("恢复默认", g.onResetShotDir)), g.shotDirLE)
 
-	shotHint := widget.NewLabel("默认不落盘：截屏 → 标注 → 点「复制到剪贴板」即可。打开开关后，截图会写入上面的目录，并出现在「截屏贴图」页的截图记录里。")
-	shotHint.Wrapping = fyne.TextWrapWord
-	shotCard := widget.NewCard("截图", "", container.NewVBox(g.shotSaveCB, dirRow, shotHint))
+	shotCard := section("截图保存", g.shotSaveCB, dirRow)
 
 	// 全局快捷键
 	hotRows := container.NewVBox()
@@ -42,7 +32,7 @@ func (g *fyneGUI) buildSettingsTab(cfg guiConfig) fyne.CanvasObject {
 		g.hotLBs[id] = lbl
 		id := id
 		hotRows.Add(container.NewBorder(nil, nil,
-			container.NewHBox(widget.NewLabel(hkNames[id]+":"), minWidth(lbl, 110)),
+			container.NewHBox(minWidth(widget.NewLabel(hkNames[id]), 132), minWidth(lbl, 140)),
 			container.NewHBox(
 				widget.NewButton("修改", func() { g.onEditHotkey(id) }),
 				widget.NewButton("恢复默认", func() { g.onResetHotkey(id) }),
@@ -52,15 +42,15 @@ func (g *fyneGUI) buildSettingsTab(cfg guiConfig) fyne.CanvasObject {
 	g.hotDisable = widget.NewCheck("禁用所有快捷键", nil)
 	g.hotDisable.SetChecked(cfg.HotDisabled)
 	g.hotDisable.OnChanged = func(on bool) { g.onHotDisableToggle(on) }
-	hotBox := widget.NewCard("全局快捷键（在其他程序里也能按）", "修改后立即生效，存进配置", container.NewVBox(hotRows, g.hotDisable))
+	hotBox := section("全局快捷键", hotRows, g.hotDisable)
 
 	// 通用
 	g.exitCloseCB = widget.NewCheck("关闭窗口时直接退出程序（不驻留"+trayLabel+"）", nil)
 	g.exitCloseCB.SetChecked(cfg.ExitOnClose)
 	g.exitCloseCB.OnChanged = func(on bool) { g.onExitOnCloseToggle(on) }
-	generalCard := widget.NewCard("通用", "", container.NewVBox(g.exitCloseCB))
+	generalCard := section("窗口行为", g.exitCloseCB)
 
-	return container.NewVScroll(container.NewVBox(shotCard, hotBox, generalCard))
+	return container.NewVScroll(container.NewVBox(shotCard, widget.NewSeparator(), hotBox, widget.NewSeparator(), generalCard))
 }
 
 // onShotSaveToggle: 切换「截图是否落盘」，立即生效并写入配置

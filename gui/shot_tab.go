@@ -123,51 +123,22 @@ func kbdProcImpl(nCode int32, wp, lp uintptr) uintptr {
 
 // buildShotTab: 构造「截屏贴图」页（mw.Create 前调用）
 // 保存目录、落盘开关、快捷键都挪到了「设置」页，这里只留动作按钮和截图记录。
-func (g *etfGUI) buildShotTab(cfg guiConfig) TabPage {
+func (g *etfGUI) buildShotTab(cfg guiConfig) Composite {
 	g.shotModel = &shotModel{}
 	g.shotModel.items = listShotFiles(g.sm.shotDir)
 
-	return TabPage{
-		Title: "截屏贴图",
-		Content: Composite{
-			Layout: VBox{Margins: Margins{Left: 8, Top: 10, Right: 8, Bottom: 8}, Spacing: 8},
-			Children: []Widget{
-				Composite{
-					Layout: HBox{Margins: Margins{}, Spacing: 6},
-					Children: []Widget{
-						PushButton{Text: "截屏", OnClicked: func() { g.sm.trigger(hkShot) }},
-						PushButton{Text: "截屏并复制", OnClicked: func() { g.sm.trigger(hkShotCopy) }},
-						PushButton{Text: "贴图", OnClicked: func() { g.sm.trigger(hkPin) }},
-						PushButton{Text: "显示/隐藏贴图", OnClicked: func() { g.sm.trigger(hkPinsHide) }},
-					},
-				},
-				Label{Text: "截图默认只复制到剪贴板、不保存文件；需要留档请到「设置」页打开「截图后保存到本地文件」。"},
-				GroupBox{
-					Title:  "截图记录（双击贴图）",
-					Layout: VBox{Margins: Margins{Left: 10, Top: 8, Right: 10, Bottom: 8}, Spacing: 6},
-					Children: []Widget{
-						TableView{
-							AssignTo: &g.shotTable,
-							Columns:  []TableViewColumn{{Title: "时间"}, {Title: "尺寸"}, {Title: "大小"}, {Title: "文件名"}},
-							Model:    g.shotModel,
-							OnItemActivated: func() {
-								i := g.shotTable.CurrentIndex()
-								if i >= 0 && i < len(g.shotModel.items) {
-									g.sm.triggerPin(g.shotModel.items[i].path)
-								}
-							},
-						},
-						Composite{
-							Layout: HBox{Margins: Margins{}, Spacing: 6},
-							Children: []Widget{
-								PushButton{Text: "清空记录（删除截图文件）", OnClicked: g.onClearShots},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
+	return column(14,
+		row(g.button(nil, "截屏", 88, primary, "", func() { g.sm.trigger(hkShot) }), g.action("截屏并复制", 114, func() { g.sm.trigger(hkShotCopy) }),
+			g.action("贴图", 78, func() { g.sm.trigger(hkPin) }), g.action("显示 / 隐藏贴图", 136, func() { g.sm.trigger(hkPinsHide) }), HSpacer{}),
+		hint("在设置中开启截图保存后，可双击下方记录贴图。"),
+		VSeparator{}, row(title("截图记录"), HSpacer{}, g.action("打开文件夹", 106, g.onOpenShotDir), g.action("删除截图文件", 126, g.onClearShots)),
+		TableView{StretchFactor: 100, AssignTo: &g.shotTable, Columns: []TableViewColumn{{Title: "时间", Width: 175}, {Title: "尺寸", Width: 104}, {Title: "大小", Width: 90}, {Title: "文件名", Width: 228}}, Model: g.shotModel,
+			OnItemActivated: func() {
+				i := g.shotTable.CurrentIndex()
+				if i >= 0 && i < len(g.shotModel.items) {
+					g.sm.triggerPin(g.shotModel.items[i].path)
+				}
+			}})
 }
 
 /* ---------------- 交互回调 ---------------- */

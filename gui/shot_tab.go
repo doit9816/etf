@@ -127,18 +127,21 @@ func (g *etfGUI) buildShotTab(cfg guiConfig) Composite {
 	g.shotModel = &shotModel{}
 	g.shotModel.items = listShotFiles(g.sm.shotDir)
 
-	return column(14,
+	tools := card(
 		row(g.button(nil, "截屏", 88, primary, "", func() { g.sm.trigger(hkShot) }), g.action("截屏并复制", 114, func() { g.sm.trigger(hkShotCopy) }),
 			g.action("贴图", 78, func() { g.sm.trigger(hkPin) }), g.action("显示 / 隐藏贴图", 136, func() { g.sm.trigger(hkPinsHide) }), HSpacer{}),
-		hint("在设置中开启截图保存后，可双击下方记录贴图。"),
-		VSeparator{}, row(title("截图记录"), HSpacer{}, g.action("打开文件夹", 106, g.onOpenShotDir), g.action("删除截图文件", 126, g.onClearShots)),
-		TableView{StretchFactor: 100, AssignTo: &g.shotTable, Columns: []TableViewColumn{{Title: "时间", Width: 175}, {Title: "尺寸", Width: 104}, {Title: "大小", Width: 90}, {Title: "文件名", Width: 228}}, Model: g.shotModel,
+		hint("在设置中开启截图保存后，可双击下方记录贴图。"))
+	tools.MaxSize = Size{Height: 100}
+	records := card(row(title("截图记录"), HSpacer{}, g.action("打开文件夹", 106, g.onOpenShotDir), g.action("删除截图文件", 126, g.onClearShots)),
+		borderless{TableView{StretchFactor: 100, AssignTo: &g.shotTable, Columns: []TableViewColumn{{Title: "时间", Width: 175}, {Title: "尺寸", Width: 104}, {Title: "大小", Width: 90}, {Title: "文件名", Width: 228}}, Model: g.shotModel,
 			OnItemActivated: func() {
 				i := g.shotTable.CurrentIndex()
 				if i >= 0 && i < len(g.shotModel.items) {
 					g.sm.triggerPin(g.shotModel.items[i].path)
 				}
-			}})
+			}}, func() walk.Widget { return g.shotTable }})
+	records.StretchFactor = 100
+	return column(14, tools, records)
 }
 
 /* ---------------- 交互回调 ---------------- */

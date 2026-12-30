@@ -130,7 +130,7 @@ func (g *workspaceView) button(dest **actionButton, label string, width int, sty
 				face, fg = walk.RGB(30, 72, 185), paper
 			}
 			fill(c, r, bg, 0)
-			if b.Focused() {
+			if b.Focused() && !b.selected {
 				fill(c, r, walk.RGB(135, 174, 255), 16)
 				r.X += 2
 				r.Y += 2

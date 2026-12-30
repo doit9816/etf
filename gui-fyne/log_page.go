@@ -38,7 +38,7 @@ func (g *fyneGUI) buildLogPage() fyne.CanvasObject {
 		view.SetMinSize(fyne.NewSize(480, 100))
 		dialog.ShowCustom("日志详情", "关闭", view, g.w)
 	}
-	return container.NewBorder(widget.NewLabel("点击记录可查看和复制完整内容"), nil, nil, nil, g.logList)
+	return container.NewBorder(widget.NewLabel("点击记录可查看和复制完整内容"), nil, nil, nil, pageCard(g.logList))
 }
 func (g *fyneGUI) appendLog(line string) {
 	g.logText = core.RecentLog(g.logText + line)

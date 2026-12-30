@@ -12,8 +12,8 @@ import (
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/app"
 	"fyne.io/fyne/v2/driver/desktop"
-	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
+	"sync/atomic"
 
 	"etf/core"
 )
@@ -66,6 +66,8 @@ type fyneGUI struct {
 	hotDisable *widget.Check
 
 	// 设置页
+	darkMode    atomic.Bool
+	darkModeCB  *widget.Check
 	exitCloseCB *widget.Check
 
 	// 托盘
@@ -135,7 +137,7 @@ func main() {
 
 	a := app.New()
 	a.SetIcon(art("brand"))
-	a.Settings().SetTheme(workspaceTheme{theme.DefaultTheme()})
+	g.applyAppearance(cfg.DarkMode)
 	w := a.NewWindow("etf 快传 - 文件互传工具")
 	w.Resize(fyne.NewSize(940, 660))
 	g.w = w

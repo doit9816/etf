@@ -16,6 +16,8 @@ func (g *fyneGUI) buildTransferTab() fyne.CanvasObject {
 	send.Importance = widget.HighImportance
 	area := canvas.NewRectangle(color.NRGBA{52, 124, 255, 20})
 	area.CornerRadius = 14
+	area.StrokeWidth = 1
+	area.StrokeColor = color.NRGBA{52, 124, 255, 55}
 	hint := label("拖入文件即可发送")
 	hint.SizeName = theme.SizeNameSubHeadingText
 	drop := container.NewStack(area, container.NewCenter(container.NewVBox(
@@ -41,7 +43,7 @@ func (g *fyneGUI) buildShareTab() fyne.CanvasObject {
 		destination = widget.NewLabel("挂载后可在 Finder 的「位置」中打开")
 		actions = container.NewHBox(g.mountBtn)
 	}
-	body := container.NewVBox(section("共享本机文件夹", dir, opts), widget.NewSeparator(),
+	body := container.NewVBox(section("共享本机文件夹", dir, opts),
 		section("挂载远端磁盘", peer, container.NewBorder(nil, nil, destination, actions)))
 	if runtime.GOOS == "darwin" {
 		g.mountCapacity = widget.NewLabel("暂无挂载")
@@ -51,7 +53,7 @@ func (g *fyneGUI) buildShareTab() fyne.CanvasObject {
 				g.updateCapacity()
 			}
 		}
-		body.Add(widget.NewSeparator())
+
 		body.Add(section("已挂载的磁盘", container.NewBorder(nil, nil, nil, container.NewHBox(widget.NewButton("刷新磁盘", func() { go g.syncMountBtns() }), g.unmountBtn), g.mountedList), g.mountCapacity))
 	}
 	return container.NewVScroll(body)
@@ -84,5 +86,5 @@ func (g *fyneGUI) buildClipboardTab(cfg guiConfig) fyne.CanvasObject {
 	details.Wrapping = fyne.TextWrapWord
 	note := widget.NewLabel("双方开启后，只连接一台设备时，复制即开始传输。收到完成提示后，在文件夹中粘贴。\n中断后重新复制同一批文件可续传。每批最多 4096 项，请预留足够的缓存空间。")
 	note.Wrapping = fyne.TextWrapWord
-	return container.NewVScroll(container.NewVBox(section("文字与图片", g.clipSyncCB, details), widget.NewSeparator(), section("文件与文件夹", g.clipFilesCB, note)))
+	return container.NewVScroll(container.NewVBox(section("文字与图片", g.clipSyncCB, details), section("文件与文件夹", g.clipFilesCB, note)))
 }

@@ -27,16 +27,11 @@ func (g *fyneGUI) workspace(cfg guiConfig) fyne.CanvasObject {
 	bottom := container.NewVBox(widget.NewSeparator())
 	selectPage := func(idx int) {
 		for i, b := range g.nav {
-			icon := desktop.Pages[i].Icon
 			b.Importance = widget.LowImportance
 			if i == idx {
 				b.Importance = widget.HighImportance
-				icon += "_dark"
-			} else if fyne.CurrentApp().Settings().ThemeVariant() != theme.VariantLight {
-				icon += "_dark"
 			}
-			b.SetIcon(art(icon))
-			b.Refresh()
+			g.refreshNavIcon(i, b)
 		}
 		g.heading.SetText(desktop.Pages[idx].Title)
 		body.Objects = []fyne.CanvasObject{pages[idx]}

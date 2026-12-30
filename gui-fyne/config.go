@@ -16,6 +16,7 @@ type guiConfig struct {
 	ShareRO     bool   `json:"share_ro,omitempty"`
 	MountTarget string `json:"mount_target,omitempty"`
 	MountDrive  string `json:"mount_drive,omitempty"`
+	DarkMode    bool   `json:"dark_mode,omitempty"`
 	ExitOnClose bool   `json:"exit_on_close,omitempty"` // true=点关闭直接退出；false(默认)=缩到托盘
 	ShareOn     bool   `json:"share_on,omitempty"`      // 共享开关状态：重启后自动恢复共享
 
@@ -116,6 +117,7 @@ func (g *fyneGUI) currentCfg() guiConfig {
 		c.HotDisabled = g.sm.disabled
 		c.ShotSave = g.sm.saveEnabled()
 	}
+	c.DarkMode = g.darkMode.Load()
 	c.ExitOnClose = g.exitOnClose
 	c.ShareOn = g.shareOn
 	if g.clipSyncCB != nil {

@@ -21,10 +21,11 @@ import (
 func TestWorkspaceNavigation(t *testing.T) {
 	a := test.NewApp()
 	defer a.Quit()
-	a.Settings().SetTheme(workspaceTheme{theme.DefaultTheme()})
+	t.Setenv("HOME", t.TempDir())
 	cfg := guiConfig{Name: "", SaveDir: "/Users/demo/etf-downloads", ShotDir: t.TempDir(), SharePort: "9323"}
 	w := a.NewWindow("ETF")
 	g := &fyneGUI{w: w}
+	g.applyAppearance(loadCfg().DarkMode)
 	g.sm = newShotMgr(g, cfg)
 	w.SetContent(g.workspace(cfg))
 	w.Resize(fyne.NewSize(940, 660))
@@ -39,28 +40,47 @@ func TestWorkspaceNavigation(t *testing.T) {
 		t.Fatal("incomplete log detail")
 	}
 	g.statusLB.SetText("使用相同的连接码，与其他设备连接")
-	for i, b := range g.nav {
-		test.Tap(b)
-		if g.heading.Text != desktop.Pages[i].Title {
-			t.Errorf("navigation %d failed", i)
+	for _, mode := range []string{"mac", "mac-dark"} {
+		dark := mode == "mac-dark"
+		if dark {
+			test.Tap(g.nav[4])
+			test.Tap(g.darkModeCB)
 		}
-		if out := os.Getenv("ETF_UI_PREVIEW"); out != "" {
-			f, err := os.Create(filepath.Join(out, fmt.Sprintf("mac%d.png", i)))
-			if err != nil {
-				t.Fatal(err)
+		if loadCfg().DarkMode != dark || g.darkModeCB.Checked != dark {
+			t.Fatal("appearance not persisted")
+		}
+		r, _, _, _ := a.Settings().Theme().Color(theme.ColorNameBackground, theme.VariantDark).RGBA()
+		if (r < 32768) != dark {
+			t.Fatal("wrong theme")
+		}
+		for i, b := range g.nav {
+			test.Tap(b)
+			if g.heading.Text != desktop.Pages[i].Title {
+				t.Errorf("navigation %d failed", i)
 			}
-			err = png.Encode(f, w.Canvas().Capture())
-			f.Close()
-			if err != nil {
-				t.Fatal(err)
+			if out := os.Getenv("ETF_UI_PREVIEW"); out != "" {
+				f, err := os.Create(filepath.Join(out, fmt.Sprintf("%s%d.png", mode, i)))
+				if err != nil {
+					t.Fatal(err)
+				}
+				err = png.Encode(f, w.Canvas().Capture())
+				f.Close()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			g.statusLB.SetText(strings.Repeat("网络超时", 120))
+			size := w.Content().MinSize()
+			g.statusLB.SetText("使用相同的连接码，与其他设备连接")
+			if size.Width > 940 || size.Height > 660 {
+				t.Errorf("page %d needs %v", i, size)
 			}
 		}
-		g.statusLB.SetText(strings.Repeat("网络超时", 120))
-		size := w.Content().MinSize()
-		g.statusLB.SetText("使用相同的连接码，与其他设备连接")
-		if size.Width > 940 || size.Height > 660 {
-			t.Errorf("page %d needs %v", i, size)
-		}
+	}
+	test.Tap(g.nav[4])
+	test.Tap(g.darkModeCB)
+	if loadCfg().DarkMode {
+		t.Fatal("light mode not restored")
 	}
 	test.Tap(g.nav[0])
 	if g.peerSel.Selected != "Windows" || g.mountedList.Selected != "MacBook Pro" || g.saveLE.Text != cfg.SaveDir || g.nameLE.Text != cfg.Name {

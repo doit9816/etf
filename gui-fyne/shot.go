@@ -159,7 +159,7 @@ func (g *fyneGUI) buildShotTab(cfg guiConfig) fyne.CanvasObject {
 	return container.NewBorder(
 		container.NewVBox(btns, hint),
 		container.NewBorder(nil, nil, nil, clearBtn),
-		nil, nil, listBox,
+		nil, nil, pageCard(listBox),
 	)
 }
 

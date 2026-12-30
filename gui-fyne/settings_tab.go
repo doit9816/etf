@@ -48,9 +48,15 @@ func (g *fyneGUI) buildSettingsTab(cfg guiConfig) fyne.CanvasObject {
 	g.exitCloseCB = widget.NewCheck("关闭窗口时直接退出程序（不驻留"+trayLabel+"）", nil)
 	g.exitCloseCB.SetChecked(cfg.ExitOnClose)
 	g.exitCloseCB.OnChanged = func(on bool) { g.onExitOnCloseToggle(on) }
-	generalCard := section("窗口行为", g.exitCloseCB)
+	g.darkModeCB = widget.NewCheck("深色模式", nil)
+	g.darkModeCB.SetChecked(cfg.DarkMode)
+	g.darkModeCB.OnChanged = func(on bool) {
+		g.applyAppearance(on)
+		saveCfg(g.currentCfg())
+	}
+	generalCard := section("外观与窗口", g.darkModeCB, g.exitCloseCB)
 
-	return container.NewVScroll(container.NewVBox(shotCard, widget.NewSeparator(), hotBox, widget.NewSeparator(), generalCard))
+	return container.NewVScroll(container.NewVBox(generalCard, shotCard, hotBox))
 }
 
 // onShotSaveToggle: 切换「截图是否落盘」，立即生效并写入配置

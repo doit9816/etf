@@ -3,6 +3,7 @@
 package main
 
 import (
+	"etf/core/notes"
 	"fmt"
 	"image/png"
 	"os"
@@ -30,6 +31,16 @@ func TestWorkspaceNavigation(t *testing.T) {
 	w.SetContent(g.workspace(cfg))
 	w.Resize(fyne.NewSize(940, 660))
 	w.Show()
+	note, field := g.editNote(notes.Note{Todo: true, Pinned: true})
+	field.SetText("发布前检查\n确认 Windows 和 Mac 安装包")
+	if !g.notes.Flush() || len(g.notes.Book.List("Mac", false, true)) != 1 {
+		t.Fatal("note not saved")
+	}
+	note.Close()
+	g.notes.Pane.Select(0)
+	if g.notes.Pane.Active.Note.ID == 0 {
+		t.Fatal("inline selection failed")
+	}
 	g.peerSel.Options = []string{"Mac mini", "Windows"}
 	g.peerSel.SetSelected("Windows")
 	g.mountedList.Options = []string{"Mac mini", "MacBook Pro"}
@@ -43,7 +54,7 @@ func TestWorkspaceNavigation(t *testing.T) {
 	for _, mode := range []string{"mac", "mac-dark"} {
 		dark := mode == "mac-dark"
 		if dark {
-			test.Tap(g.nav[4])
+			test.Tap(g.nav[5])
 			test.Tap(g.darkModeCB)
 		}
 		if loadCfg().DarkMode != dark || g.darkModeCB.Checked != dark {
@@ -77,7 +88,7 @@ func TestWorkspaceNavigation(t *testing.T) {
 			}
 		}
 	}
-	test.Tap(g.nav[4])
+	test.Tap(g.nav[5])
 	test.Tap(g.darkModeCB)
 	if loadCfg().DarkMode {
 		t.Fatal("light mode not restored")

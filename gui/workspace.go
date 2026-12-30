@@ -74,14 +74,14 @@ func field(s string) Label {
 	return Label{Text: s, TextColor: muted, MinSize: Size{Width: 68}, MaxSize: Size{Width: 68}}
 }
 func (g *etfGUI) workspace(cfg guiConfig) MainWindow {
-	contents := []Composite{g.buildTransferTab(cfg), g.buildShareTab(cfg), g.buildClipboardTab(cfg), g.buildShotTab(cfg), g.buildSettingsTab(cfg),
+	contents := []Composite{g.buildTransferTab(cfg), g.buildShareTab(cfg), g.buildClipboardTab(cfg), g.buildShotTab(cfg), g.buildNotes(), g.buildSettingsTab(cfg),
 		card(borderless{TextEdit{AssignTo: &g.logTE, ReadOnly: true, VScroll: true}, func() walk.Widget { return g.logTE }})}
 	g.pages = make([]*walk.Composite, len(contents))
 	g.nav = make([]*actionButton, len(contents))
 	nav := []Widget{row(g.artwork("brand", 38, 38, rail), Label{Text: "ETF 快传", TextColor: ink, Font: Font{Family: "Microsoft YaHei UI", PointSize: 14, Bold: true}}), VSpacer{Size: 16}}
 	stack := Composite{StretchFactor: 100, Layout: VBox{MarginsZero: true, SpacingZero: true}}
 	for i, page := range desktop.Pages {
-		if i == 4 {
+		if i == 5 {
 			nav = append(nav, VSpacer{StretchFactor: 100}, VSpacer{Size: 6})
 		}
 		nav = append(nav, g.button(&g.nav[i], page.Title, 156, navigation, page.Icon, func() { g.selectPage(i) }))

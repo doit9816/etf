@@ -110,6 +110,10 @@ func (g *workspaceView) button(dest **actionButton, label string, width int, sty
 			bg, face, fg := paper, walk.RGB(237, 242, 251), ink
 			name := icon
 			switch style {
+			case normal:
+				if b.selected {
+					face, fg = walk.RGB(222, 233, 255), blue
+				}
 			case sendAction:
 				bg = dropTint
 				fallthrough

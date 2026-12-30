@@ -87,6 +87,13 @@ func (g *fyneGUI) buildTrayMenu() *fyne.Menu {
 
 	return fyne.NewMenu("etf 快传",
 		openIt,
+		fyne.NewMenuItem("新建便签", func() {
+			if g.notes.New != nil {
+				g.notes.New()
+			} else {
+				g.showWindow()
+			}
+		}),
 		refreshIt,
 		logsIt,
 		fyne.NewMenuItemSeparator(),
@@ -129,6 +136,9 @@ func (g *fyneGUI) hideToTray() {
 // （NSMenu 跟踪循环里等主线程），实测窗口和菜单栏图标都消失了、进程却一直挂着。
 // 直接 OS 级退出最干脆：进程一死，in-process 的组网实例、共享服务、托盘图标全都随之释放。
 func (g *fyneGUI) exitApp() {
+	if !g.notes.Flush() {
+		return
+	}
 	saveCfg(g.currentCfg()) // 退出前把界面上的配置（含连接码）落盘
 	g.stopShare()
 	// 留一点时间让日志/配置落盘，再退出

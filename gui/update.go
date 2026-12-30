@@ -83,6 +83,12 @@ func (g *etfGUI) onCheckUpdate() {
 			g.msgBox("检查更新", "下载失败: "+err.Error(), walk.MsgBoxIconWarning)
 			return
 		}
+		saved := make(chan bool, 1)
+		g.uiSync(func() { saved <- g.notes.Flush() })
+		if !<-saved {
+			g.setStatus("有便签未保存，已暂停升级")
+			return
+		}
 		if err := core.ApplyUpdate(path, g.logf); err != nil {
 			g.setStatus("升级失败: " + err.Error())
 			g.msgBox("检查更新", "启动安装失败: "+err.Error(), walk.MsgBoxIconWarning)

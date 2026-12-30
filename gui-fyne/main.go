@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 
 	"etf/core"
+	"etf/core/notes"
 )
 
 const (
@@ -24,6 +25,7 @@ const (
 )
 
 type fyneGUI struct {
+	notes              notes.Board
 	mountCapacity      *widget.Label
 	capacityGeneration uint64
 	w                  fyne.Window

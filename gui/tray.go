@@ -117,6 +117,10 @@ func (g *etfGUI) initTray() {
 			return
 		}
 		// 托盘图标没建起来就别拦关闭，否则窗口关了就没法再打开
+		if !g.notes.Flush() {
+			*canceled = true
+			return
+		}
 		if g.ni == nil {
 			g.exiting = true
 			g.stopShare()
@@ -147,6 +151,12 @@ func (g *etfGUI) buildTrayMenu() {
 	open.SetText("打开主界面")
 	open.Triggered().Attach(func() { g.showWindow() })
 	menu.Actions().Add(open)
+	if g.notes.New != nil {
+		add := walk.NewAction()
+		add.SetText("新建便签")
+		add.Triggered().Attach(g.notes.New)
+		menu.Actions().Add(add)
+	}
 
 	logs := walk.NewAction()
 	logs.SetText("打开日志文件夹")
@@ -213,6 +223,9 @@ func (g *etfGUI) hideToTray() {
 
 // exitApp: 真正退出（存配置 → 停共享 → 收托盘图标 → 关窗口 → Run 返回）
 func (g *etfGUI) exitApp() {
+	if !g.notes.Flush() {
+		return
+	}
 	g.exiting = true
 	saveCfg(g.currentCfg()) // 退出前把界面上的配置（含连接码）落盘
 	g.stopShare()

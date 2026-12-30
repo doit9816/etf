@@ -3,6 +3,7 @@
 package main
 
 import (
+	"etf/core/notes"
 	"fmt"
 	"image"
 	"image/png"
@@ -25,6 +26,7 @@ func TestWorkspace(t *testing.T) {
 	if out == "" {
 		t.Skip("set ETF_UI_PREVIEW to an output directory")
 	}
+	t.Setenv("AppData", t.TempDir())
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	cfg := guiConfig{SaveDir: "D:\\Downloads", ShareDir: "D:\\Shared", SharePort: "9323", MountDrive: "Z", ShotDir: t.TempDir()}
@@ -36,6 +38,7 @@ func TestWorkspace(t *testing.T) {
 		t.Fatal(err)
 	}
 	g.bindActions()
+	g.notes.Refresh()
 	g.mw.SetTitle("ETF 快传 · 界面预览")
 	g.peerCB.SetModel([]string{"Mac mini  (10.126.126.1)", "MacBook Pro"})
 	g.peerCB.SetCurrentIndex(0)
@@ -43,6 +46,19 @@ func TestWorkspace(t *testing.T) {
 	g.mountedList.SetCurrentIndex(1)
 	g.logTE.SetText(strings.Repeat("长日志 abcdef1234567890 ", 500))
 	g.mw.Show()
+	note, field := g.editNote(notes.Note{Todo: true, Pinned: true})
+	if note == nil {
+		t.Fatal("note window")
+	}
+	field.SetText("发布前检查\r\n确认 Windows 和 Mac 安装包")
+	if err := note.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if len(g.notes.Book.List("Mac", false, true)) != 1 {
+		t.Error("note failed to save on close")
+	}
+	g.notes.Pane.Select(0)
+	g.mw.Activate()
 	go func() {
 		time.Sleep(400 * time.Millisecond)
 		var initial walk.Size

@@ -19,7 +19,7 @@ func Image(name string) []byte {
 
 var Pages = [...]struct{ Title, Icon string }{
 	{"文件互传", "transfer"}, {"磁盘共享", "disk"}, {"剪贴板同步", "clip"},
-	{"截屏贴图", "shot"}, {"设置", "settings"}, {"运行日志", "log"},
+	{"截屏贴图", "shot"}, {"便签", "notes"}, {"设置", "settings"}, {"运行日志", "log"},
 }
 
 // ConnectLabel follows the same choice as the desktop connect handlers.

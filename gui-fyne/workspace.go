@@ -16,7 +16,7 @@ import (
 // Keep each page alive so selections, scroll positions and transfer state survive navigation.
 func (g *fyneGUI) workspace(cfg guiConfig) fyne.CanvasObject {
 	g.initControls(cfg)
-	pages := []fyne.CanvasObject{g.buildTransferTab(), g.buildShareTab(), g.buildClipboardTab(cfg), g.buildShotTab(cfg), g.buildSettingsTab(cfg), g.buildLogPage()}
+	pages := []fyne.CanvasObject{g.buildTransferTab(), g.buildShareTab(), g.buildClipboardTab(cfg), g.buildShotTab(cfg), g.buildNotes(), g.buildSettingsTab(cfg), g.buildLogPage()}
 	g.heading = label("")
 	g.heading.SizeName = theme.SizeNameHeadingText
 	body := container.NewStack()
@@ -41,7 +41,7 @@ func (g *fyneGUI) workspace(cfg guiConfig) fyne.CanvasObject {
 		b := widget.NewButton(p.Title, func() { selectPage(i) })
 		b.Alignment = widget.ButtonAlignLeading
 		g.nav[i] = b
-		if i < 4 {
+		if i < 5 {
 			nav.Add(b)
 		} else {
 			bottom.Add(b)

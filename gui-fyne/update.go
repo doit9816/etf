@@ -84,6 +84,12 @@ func (g *fyneGUI) onCheckUpdate() {
 							g.ui(func() { dialog.ShowError(fmt.Errorf("下载失败: %v", err), g.w) })
 							return
 						}
+						var saved bool
+						fyne.DoAndWait(func() { saved = g.notes.Flush() })
+						if !saved {
+							g.setStatus("有便签未保存，已暂停升级")
+							return
+						}
 						if err := core.ApplyUpdate(path, g.logf); err != nil {
 							g.logf("[更新] 升级失败: %v", err)
 							g.ui(func() { dialog.ShowError(fmt.Errorf("启动安装失败: %v", err), g.w) })

@@ -17,6 +17,7 @@ import (
 	"github.com/lxn/walk"
 
 	"etf/core"
+	"etf/core/notes"
 )
 
 const defaultPort = "9321"
@@ -33,6 +34,7 @@ func appTitle() string {
 }
 
 type etfGUI struct {
+	notes          notes.Board
 	preferredNodes []string
 	mw             *walk.MainWindow
 	workspaceView
@@ -153,6 +155,9 @@ func main() {
 		os.Exit(1)
 	}
 	g.bindActions()
+	if g.notes.Refresh != nil {
+		g.notes.Refresh()
+	}
 	g.cfgReady = true // 控件全部就绪后才允许把连接码等改动写回配置
 
 	// 自测/直达：ETF_GUI_TAB=1 磁盘共享 / 2 剪贴板同步 / 3 截屏贴图 / 4 设置
@@ -167,7 +172,7 @@ func main() {
 		case "3":
 			idx = 3
 		case "4":
-			idx = 4
+			idx = 5
 		}
 		if idx >= 0 {
 			go func() {

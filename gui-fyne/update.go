@@ -36,6 +36,7 @@ func (g *fyneGUI) onCheckUpdate() {
 	go func() {
 		info, hasNew, err := core.CheckUpdate(g.logf)
 		if err != nil {
+			g.logf("[更新] 检查失败: %v", err)
 			g.setStatus("检查更新失败: " + err.Error())
 			g.ui(func() { dialog.ShowError(fmt.Errorf("检查更新失败: %v", err), g.w) })
 			return
@@ -48,15 +49,19 @@ func (g *fyneGUI) onCheckUpdate() {
 			return
 		}
 		if info.Asset == "" {
-			// Linux：无自动升级安装包，引导网页下载
-			g.setStatus("发现新版本 " + info.Tag + "，Linux 请到 Release 页手动下载")
+			// 无自动升级安装包，引导网页下载
+			g.setStatus("发现新版本 " + info.Tag + "，请到 Release 页手动下载")
 			g.ui(func() {
 				dialog.ShowConfirm("发现新版本 "+info.Tag,
 					"发现新版本 "+info.Tag+"（当前 v"+core.AppVersion+"）。\n"+
-						"Linux 平台暂不支持自动升级，是否打开 Release 页面手动下载？",
+						"暂时无法自动下载，是否打开 Release 页面手动下载？",
 					func(ok bool) {
 						if ok {
-							exec.Command("xdg-open", info.URL).Start()
+							cmd := "xdg-open"
+							if runtime.GOOS == "darwin" {
+								cmd = "open"
+							}
+							exec.Command(cmd, info.URL).Start()
 						}
 					}, g.w)
 			})

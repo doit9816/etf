@@ -47,6 +47,7 @@ func (g *etfGUI) onCheckUpdate() {
 		defer core.RecoverPanic("onCheckUpdate")
 		info, hasNew, err := core.CheckUpdate(g.logf)
 		if err != nil {
+			g.logf("[更新] 检查失败: %v", err)
 			g.setStatus("检查更新失败: " + err.Error())
 			g.msgBox("检查更新", "检查更新失败: "+err.Error(), walk.MsgBoxIconWarning)
 			return
@@ -54,6 +55,13 @@ func (g *etfGUI) onCheckUpdate() {
 		if !hasNew {
 			g.setStatus("已是最新版本 v" + core.AppVersion)
 			g.msgBox("检查更新", "已是最新版本 v"+core.AppVersion, walk.MsgBoxIconInformation)
+			return
+		}
+		if info.Asset == "" {
+			g.setStatus("发现新版本 " + info.Tag)
+			if g.msgBox("检查更新", "发现新版本 "+info.Tag+"，暂时无法自动下载。是否打开 GitHub 发布页手动下载？", walk.MsgBoxYesNo|walk.MsgBoxIconQuestion) == walk.DlgCmdYes {
+				openURL(info.URL)
+			}
 			return
 		}
 		g.logf("[更新] 已确认有新版，等待用户选择（资源: %s, 大小: %d）", info.Asset, info.Size)

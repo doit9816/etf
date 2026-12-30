@@ -14,7 +14,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -53,20 +52,51 @@ func CheckUpdate(logf func(string, ...any)) (*ReleaseInfo, bool, error) {
 		}
 	}
 	client := &http.Client{Timeout: 20 * time.Second}
-	req, err := http.NewRequest("GET", repoAPI, nil)
+	say("[更新] 正在检查最新版本…")
+	info, err := checkRelease(client, say)
 	if err != nil {
 		return nil, false, err
 	}
+	hasNew := newerRelease(info.Ver, AppVersion)
+	if hasNew {
+		say("[更新] 发现新版本 %s（当前 %s）", info.Tag, AppVersion)
+	} else {
+		say("[更新] 已是最新版本 %s", AppVersion)
+	}
+	return info, hasNew, nil
+}
+
+func installerName() string {
+	// 按当前平台挑安装包
+	want := ""
+	switch runtime.GOOS {
+	case "windows":
+		want = "etf-windows-setup.exe"
+	case "darwin":
+		if runtime.GOARCH == "arm64" {
+			want = "etf-darwin-arm64.pkg"
+		} else {
+			want = "etf-darwin-amd64.pkg"
+		}
+	}
+	return want
+}
+
+func apiRelease(client *http.Client) (*ReleaseInfo, error) {
+	req, err := http.NewRequest("GET", repoAPI, nil)
+	if err != nil {
+		return nil, err
+	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", "etf-updater")
-	say("[更新] 正在检查最新版本…")
+
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, false, fmt.Errorf("无法访问 GitHub: %v", err)
+		return nil, fmt.Errorf("无法访问 GitHub: %v", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, false, fmt.Errorf("GitHub 返回 %d", resp.StatusCode)
+		return nil, fmt.Errorf("GitHub 返回 %d", resp.StatusCode)
 	}
 	var rel struct {
 		TagName    string `json:"tag_name"`
@@ -81,23 +111,12 @@ func CheckUpdate(logf func(string, ...any)) (*ReleaseInfo, bool, error) {
 		} `json:"assets"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&rel); err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	ver := strings.TrimPrefix(rel.TagName, "v")
 	info := &ReleaseInfo{Tag: rel.TagName, Ver: ver, URL: repoPageURL}
 
-	// 按当前平台挑安装包
-	want := ""
-	switch runtime.GOOS {
-	case "windows":
-		want = "etf-windows-setup.exe"
-	case "darwin":
-		if runtime.GOARCH == "arm64" {
-			want = "etf-darwin-arm64.pkg"
-		} else {
-			want = "etf-darwin-amd64.pkg"
-		}
-	}
+	want := installerName()
 	for _, a := range rel.Assets {
 		if want != "" && a.Name == want {
 			info.Digest = a.Digest
@@ -106,17 +125,7 @@ func CheckUpdate(logf func(string, ...any)) (*ReleaseInfo, bool, error) {
 		}
 	}
 
-	hasNew := false
-	// 开发构建（版本非 x.y.z 格式，如 0.0.0 / main）不提示升级，避免误报
-	if cur, _ := regexp.MatchString(`^\d+\.\d+\.\d+$`, AppVersion); cur {
-		hasNew = compareVersions(ver, AppVersion) > 0
-	}
-	if hasNew {
-		say("[更新] 发现新版本 %s（当前 %s）", rel.TagName, AppVersion)
-	} else {
-		say("[更新] 已是最新版本 %s", AppVersion)
-	}
-	return info, hasNew, nil
+	return info, nil
 }
 
 // compareVersions: 语义化版本比较（按 "." 分段转数字，段数不齐补 0）。
